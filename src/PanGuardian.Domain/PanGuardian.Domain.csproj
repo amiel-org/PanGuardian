@@ -1,13 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net8.0-windows</TargetFramework>
-    <Nullable>enable</Nullable>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <LangVersion>latest</LangVersion>
+    <TargetFramework>net8.0</TargetFramework>
     <AssemblyName>PanGuardian.Domain</AssemblyName>
+    <RootNamespace>PanGuardian.Domain</RootNamespace>
   </PropertyGroup>
-
   <ItemGroup>
     <ProjectReference Include="..\PanGuardian.Contracts\PanGuardian.Contracts.csproj" />
+  </ItemGroup>
+  <ItemGroup Label="ExcludeLegacyV1">
+    <Compile Remove="Entities\**;Enums\RecommendedAction.cs;Interfaces\IMigrationExecutor.cs;Interfaces\IMigrationPlanner.cs;Interfaces\IMigrationPrechecker.cs;Interfaces\IMigrationRecordStore.cs;Interfaces\IMigrationRollbackExecutor.cs;Interfaces\IMigrationRollbackStore.cs;Interfaces\IMigrationSwitcher.cs;Interfaces\IScannerService.cs;Interfaces\IStorageFormatter.cs" />
   </ItemGroup>
 </Project>

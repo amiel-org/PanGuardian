@@ -1,54 +1,39 @@
-# 盘管家（PanGuardian）
+# 盘管家（PanGuardian v2）
 
-一个面向 Windows 本地环境的 C 盘空间治理工具，帮助用户定位空间占用、安全清理可回收数据，并将微信、企业微信和桌面等高增长目录迁移到其他磁盘。
+面向 Windows 10 / 11 的本地 C 盘空间治理与 AI 诊断工具，采用 **本地确定性安全红线 + 可选 OpenAI 兼容 AI 语义诊断** 的混合架构。
 
-> 当前为功能原型。执行清理或目录迁移前，请先备份重要数据。
+## 核心能力
 
-![盘管家界面预览](src/PanGuardian.App/ui-open-design-cockpit-final-preview.png)
+- **全盘与专项空间扫描**
+  - 快速扫描与深度穿透扫描（支持取消与进度条，跳过目录联接防重复统计）。
+  - 覆盖系统缓存与组件（`%TEMP%`、`WinSxS`、`SoftwareDistribution`、`CBS`、`CrashDumps`）、开发与 AI 工具缓存（`uv`、`npm-cache`、`pip`、`WinGet`、Codex 旧运行时、Electron `*-updater`、旧日志）、浏览器真缓存（仅 `Cache`/`Code Cache`/`GPUCache`，严格保留登录态与 Cookie）、微信 3.x/4.x 与企业微信。
+  - 基于 SQLite（`%LocalAppData%\PanGuardian\panguardian.db`）保存历史快照，展示两次扫描间的真实空间变化。
+- **安全清理与实测核验**
+  - 本地 `SafetyGuard` 硬拦截系统核心目录、个人文档/图片、微信聊天数据库、含 `.exe/.dll` 的程序内核目录以及 `RebootPending` 状态下的 Windows 更新缓存。
+  - 每次清理前后重新实测目录大小与磁盘可用空间差值，杜绝“假成功”；支持移入回收站后自动清空以立即释放空间，以及按需 UAC 提权执行官方 `DISM /StartComponentCleanup`。
+  - 桌面/下载旧大文件仅提供安全归档（复制 + 大小校验后再移出）。
+- **微信与企业微信无损迁移**
+  - 精细隔离媒体附件目录（`FileStorage` / `attach`）与受保护的聊天数据库（`Msg` / `db_storage`）。
+  - 自动探测可用空间最大的 NTFS 非系统盘（不再写死 `D:\`），复制、切换、回滚三步均强制校验应用进程退出与空间余量。
+  - 通过原生 Win32 `DeviceIoControl` 创建 NTFS 目录联接（无 `cmd.exe` 命令拼接风险），支持一键回滚。
+- **可选 OpenAI 兼容 AI 深度诊断**
+  - 支持在设置页手动填写任意 OpenAI 兼容接口的 `Base URL`、`API Key` 与 `Model`（无预设厂商绑定），密钥通过 Windows DPAPI 加密存储在本地用户目录，绝不明文落盘。
+  - 仅发送脱敏后的目录结构元数据（可先预览、自动隐藏用户名、不传文件内容），模型结论仍会经本地 `SafetyGuard` 二次核验。
 
-## 已实现
-
-- `C# + .NET 8 + WPF` 桌面界面和分层项目结构
-- Windows 系统盘、微信、企业微信、桌面、下载和临时目录扫描
-- 大文件与增长来源展示
-- 清理候选扫描，删除操作默认进入回收站
-- 微信 / 企业微信目录迁移、目录联接切换和回滚流程
-- 迁移前置检查、记录与恢复点
-
-## 文档
-
-- [产品方案](docs/PRODUCT_SPEC.md)
-- [页面原型与交互流程](docs/UI_FLOW.md)
-- [技术架构与项目骨架](docs/TECH_ARCHITECTURE.md)
-
-## 环境要求
-
-- Windows 10 或 Windows 11
-- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
-- Visual Studio 2022（可选，需安装“.NET 桌面开发”工作负载）
-
-## 本地构建与运行
+## 本地构建、测试与运行
 
 ```powershell
 dotnet build .\PanGuardian.sln
+dotnet test .\src\PanGuardian.Tests\PanGuardian.Tests.csproj
 dotnet run --project .\src\PanGuardian.App\PanGuardian.App.csproj
 ```
 
-部分系统临时目录和目录联接操作可能需要管理员权限。
+## 项目分层
 
-## 日常更新到 GitHub
-
-在仓库目录中执行：
-
-```powershell
-.\Update-GitHub.ps1 -Message "说明这次改了什么"
-```
-
-脚本会依次提交本地修改、同步远端更新并推送到 GitHub。建议一次提交只处理一个明确事项，提交说明写清“改了什么”；不要把密码、密钥、个人数据和编译产物加入仓库。
-
-## 下一步
-
-- 增加自动化测试和持续集成
-- 补充 SQLite 扫描快照与历史趋势
-- 完善定时巡查和增长预警
-- 增加安装包与版本发布流程
+- `PanGuardian.Contracts`：跨层 DTO 与数据契约
+- `PanGuardian.Domain`：领域枚举与核心接口
+- `PanGuardian.Infrastructure`：SQLite 快照与迁移状态存储、Windows DPAPI 密钥存储、原生 Win32 平台服务、OpenAI 兼容诊断客户端
+- `PanGuardian.Adapters`：系统/开发与 AI 缓存/浏览器/微信/企微/桌面下载专项适配器
+- `PanGuardian.Application`：`SafetyGuard` 红线引擎、全盘扫描、实测核验清理、无损迁移与回滚编排
+- `PanGuardian.App`：极简浅色侧边栏 WPF 桌面端
+- `PanGuardian.Tests`：xUnit 自动化单元测试

@@ -1,9 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net8.0-windows</TargetFramework>
-    <Nullable>enable</Nullable>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <LangVersion>latest</LangVersion>
+    <TargetFramework>net8.0</TargetFramework>
     <AssemblyName>PanGuardian.Contracts</AssemblyName>
+    <RootNamespace>PanGuardian.Contracts</RootNamespace>
   </PropertyGroup>
+  <ItemGroup Label="ExcludeLegacyV1">
+    <Compile Remove="Dtos\ActionSuggestionDto.cs;Dtos\CleanupCandidateDto.cs;Dtos\DashboardSnapshotDto.cs;Dtos\LargeFileDto.cs;Dtos\MigrationCandidateDto.cs;Dtos\MigrationExecutionResultDto.cs;Dtos\MigrationPlanDto.cs;Dtos\MigrationPrecheckResultDto.cs;Dtos\MigrationRecordEntry.cs;Dtos\MigrationRollbackPointDto.cs;Dtos\MigrationRollbackResultDto.cs;Dtos\MigrationSwitchResultDto.cs;Dtos\SourceDetailDto.cs;Dtos\SourceUsageDto.cs" />
+  </ItemGroup>
 </Project>
