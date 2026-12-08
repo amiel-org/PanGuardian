@@ -1,15 +1,18 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net8.0-windows</TargetFramework>
-    <Nullable>enable</Nullable>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <LangVersion>latest</LangVersion>
+    <TargetFramework>net8.0</TargetFramework>
     <AssemblyName>PanGuardian.Infrastructure</AssemblyName>
+    <RootNamespace>PanGuardian.Infrastructure</RootNamespace>
   </PropertyGroup>
-
   <ItemGroup>
-    <ProjectReference Include="..\PanGuardian.Application\PanGuardian.Application.csproj" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.10" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\PanGuardian.Domain\PanGuardian.Domain.csproj" />
     <ProjectReference Include="..\PanGuardian.Contracts\PanGuardian.Contracts.csproj" />
+  </ItemGroup>
+  <ItemGroup Label="ExcludeLegacyV1">
+    <Compile Remove="Persistence\Placeholder.cs" />
   </ItemGroup>
 </Project>
