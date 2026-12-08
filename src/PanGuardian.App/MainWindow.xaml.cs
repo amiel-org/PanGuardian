@@ -1,419 +1,466 @@
 using System.IO;
 using System.Windows;
-using System.Windows.Input;
+using System.Windows.Controls;
+using PanGuardian.Adapters.Sources;
 using PanGuardian.App.ViewModels;
 using PanGuardian.Application.Orchestrators;
 using PanGuardian.Application.Services;
 using PanGuardian.Contracts.Dtos;
+using PanGuardian.Domain.Enums;
+using PanGuardian.Domain.Interfaces;
+using PanGuardian.Infrastructure.Ai;
+using PanGuardian.Infrastructure.Persistence;
+using PanGuardian.Infrastructure.System;
 
 namespace PanGuardian.App;
 
 public partial class MainWindow : Window
 {
-    private readonly WindowsScannerService _scannerService = new();
-    private readonly MigrationPlannerService _migrationPlanner = new();
-    private readonly ByteSizeFormatter _formatter = new();
-    private readonly CleanupService _cleanupService = new();
-    private bool _firstLoadCompleted;
+    private readonly DashboardOrchestrator _orchestrator;
+    private readonly MainViewModel _vm;
+    private CancellationTokenSource? _activeCts;
+    private bool _initialized;
 
     public MainWindow()
     {
         InitializeComponent();
-        ApplyResponsiveWindowSize();
-        DataContext = CreateLoadingViewModel();
-        Loaded += LoadDashboardAfterWindowShown;
+
+        var db = new SqliteDatabase();
+        var snapRepo = new SqliteSnapshotRepository(db);
+        var migRepo = new SqliteMigrationStateRepository(db);
+        var platform = new WindowsPlatformService();
+        var formatter = new ByteSizeFormatter();
+        var safetyGuard = new SafetyGuard();
+        var aiStore = new DpapiAiConfigStore();
+        var aiAdvisor = new OpenAiCompatibleAdvisorService(safetyGuard, platform);
+
+        ISourceAdapter[] adapters =
+        [
+            new WindowsSystemAdapter(),
+            new DevAndAiCacheAdapter(),
+            new BrowserCacheAdapter(),
+            new WeChatAdapter(),
+            new WeComAdapter(),
+            new DesktopAndDownloadsAdapter()
+        ];
+
+        var scanner = new WindowsScannerService(adapters, snapRepo, platform, safetyGuard, formatter);
+        var cleanup = new CleanupService(adapters, safetyGuard, platform, snapRepo, formatter);
+        var planner = new MigrationPlannerService(platform, migRepo);
+        var prechecker = new MigrationPrecheckService(platform, formatter);
+        var executor = new MigrationExecutorService(prechecker, migRepo);
+        var switcher = new MigrationSwitchService(platform, migRepo);
+        var rollback = new MigrationRollbackExecutorService(platform, migRepo);
+
+        _orchestrator = new DashboardOrchestrator(
+            scanner, cleanup, planner, executor, switcher, rollback,
+            aiStore, aiAdvisor, platform, formatter);
+
+        _vm = new MainViewModel();
+        DataContext = _vm;
+        LoadAiConfigIntoUi();
+
+        Loaded += OnWindowLoaded;
     }
 
-    private void ApplyResponsiveWindowSize()
+    private void LoadAiConfigIntoUi()
     {
-        var area = SystemParameters.WorkArea;
-        Width = Math.Min(1460, area.Width - 60);
-        Height = Math.Min(920, area.Height - 60);
-        MinWidth = Math.Min(1240, area.Width);
-        MinHeight = Math.Min(780, area.Height);
+        var cfg = _orchestrator.AiConfigStore.Load();
+        _vm.AiBaseUrl = cfg.BaseUrl;
+        _vm.AiModel = cfg.Model;
+        _vm.AiMaskUserPaths = cfg.MaskUserPaths;
+        ApiKeyBox.Password = cfg.ApiKey;
+        _vm.AiConfigStorageHint = $"本地配置文件：{_orchestrator.AiConfigStore.GetStoragePath()}";
+        _vm.AiConfigStatusText = cfg.IsConfigured ? "已加载本地加密配置（可点击测试连通性）" : "未配置 API Key（本地扫描/清理/迁移可正常离线使用）";
     }
 
-    private MainWindowViewModel? CurrentViewModel => DataContext as MainWindowViewModel;
-
-    private MainWindowViewModel CreateLoadingViewModel()
+    private async void OnWindowLoaded(object sender, RoutedEventArgs e)
     {
-        return new MainWindowViewModel
+        if (_initialized) return;
+        _initialized = true;
+        await RunFullRefreshAsync(ScanMode.Quick);
+    }
+
+    private void OnNavClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && int.TryParse(btn.Tag?.ToString(), out var idx))
         {
-            Dashboard = DashboardViewModel.CreateLoading(_formatter),
-            Migration = MigrationViewModel.CreateLoading(),
-            Cleanup = CleanupViewModel.Create()
+            _vm.ActiveSectionIndex = idx;
+        }
+    }
+
+    private void OnSuggestionActionClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn) return;
+        _vm.ActiveSectionIndex = btn.Tag?.ToString() switch
+        {
+            "Space" => 1,
+            "Cleanup" => 2,
+            "Migration" => 3,
+            "Settings" => 4,
+            _ => 0
         };
     }
 
-    private async void LoadDashboardAfterWindowShown(object sender, RoutedEventArgs e)
+    private void OnCancelBusyClick(object sender, RoutedEventArgs e)
     {
-        if (_firstLoadCompleted)
-        {
-            return;
-        }
-
-        _firstLoadCompleted = true;
-        await ReloadAsync();
+        _activeCts?.Cancel();
+        _vm.BusyMessage = "正在取消当前任务...";
     }
 
-    private async Task ReloadAsync()
-    {
-        var viewModel = CurrentViewModel ?? CreateLoadingViewModel();
-        if (DataContext is null)
-        {
-            DataContext = viewModel;
-        }
+    private async void OnQuickScanClick(object sender, RoutedEventArgs e) => await RunFullRefreshAsync(ScanMode.Quick);
+    private async void OnDeepScanClick(object sender, RoutedEventArgs e) => await RunFullRefreshAsync(ScanMode.Deep);
 
-        viewModel.Dashboard = DashboardViewModel.CreateLoading(_formatter);
-        viewModel.Migration = MigrationViewModel.CreateLoading();
+    private async Task RunFullRefreshAsync(ScanMode mode)
+    {
+        if (_vm.IsBusy) return;
+
+        _activeCts?.Dispose();
+        _activeCts = new CancellationTokenSource();
+        var ct = _activeCts.Token;
+
+        _vm.IsBusy = true;
+        _vm.BusyPercent = 5;
+        _vm.BusyMessage = mode == ScanMode.Deep ? "正在执行深度穿透扫描..." : "正在执行快速空间扫描...";
+
+        var progress = new Progress<ScanProgressDto>(p =>
+        {
+            _vm.BusyMessage = p.Stage;
+            _vm.BusyPercent = p.Percent;
+        });
 
         try
         {
-            var result = await Task.Run(() =>
-            {
-                var orchestrator = new DashboardOrchestrator(_scannerService);
-                return new
-                {
-                    Dashboard = DashboardViewModel.Create(orchestrator, _formatter),
-                    Migration = MigrationViewModel.Create(_migrationPlanner, _formatter)
-                };
-            });
+            var snap = await _orchestrator.ScanAsync(mode, progress, ct);
+            _vm.ApplySnapshot(snap, _orchestrator.Formatter);
 
-            viewModel.Dashboard = result.Dashboard;
-            viewModel.Migration = result.Migration;
+            var candidates = await _orchestrator.Cleanup.ScanCandidatesAsync(ct);
+            _vm.ApplyCleanupCandidates(candidates, _orchestrator.Formatter);
+
+            var migPlan = await Task.Run(() => _orchestrator.MigrationPlanner.BuildPlan(_vm.SelectedTargetDrive), ct);
+            _vm.ApplyMigrationPlan(migPlan, _orchestrator.Formatter);
+        }
+        catch (OperationCanceledException)
+        {
+            _vm.BusyMessage = "已取消扫描。";
         }
         catch (Exception ex)
         {
-            viewModel.Dashboard = DashboardViewModel.CreateError($"后台扫描失败：{ex.Message}", _formatter);
-            viewModel.Migration = MigrationViewModel.CreateError(ex.Message);
+            MessageBox.Show(this, $"扫描过程出现异常：{ex.Message}", "扫描提示", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
-    }
-
-    private async void RefreshDashboard(object sender, RoutedEventArgs e)
-    {
-        await ReloadAsync();
-    }
-
-    private async void ScanCleanupCandidates(object sender, RoutedEventArgs e)
-    {
-        var viewModel = CurrentViewModel;
-        if (viewModel is null)
+        finally
         {
-            return;
+            _vm.IsBusy = false;
+            _vm.BusyPercent = 0;
         }
+    }
 
-        MainTabs.SelectedIndex = 3;
-        viewModel.Cleanup.SetStatus("正在后台扫描可清理文件，请稍候。");
-
+    private async void OnScanCleanupClick(object sender, RoutedEventArgs e)
+    {
+        if (_vm.IsBusy) return;
+        _vm.IsBusy = true;
+        _vm.BusyMessage = "正在重新计算可清理候选...";
         try
         {
-            var candidates = await Task.Run(_cleanupService.ScanCleanupCandidates);
-            viewModel.Cleanup.SetCandidates(candidates, _formatter);
+            var candidates = await _orchestrator.Cleanup.ScanCandidatesAsync();
+            _vm.ApplyCleanupCandidates(candidates, _orchestrator.Formatter);
         }
         catch (Exception ex)
         {
-            viewModel.Cleanup.SetStatus($"扫描可清理文件失败：{ex.Message}");
-            ShowSafeMessage("扫描可清理文件失败", ex.Message, MessageBoxImage.Error);
+            MessageBox.Show(this, ex.Message, "扫描失败", MessageBoxButton.OK, MessageBoxImage.Error);
         }
-    }
-
-    private void SelectAllCleanup(object sender, RoutedEventArgs e)
-    {
-        CurrentViewModel?.Cleanup.SelectAll(_formatter);
-    }
-
-    private void UnselectAllCleanup(object sender, RoutedEventArgs e)
-    {
-        CurrentViewModel?.Cleanup.UnselectAll(_formatter);
-    }
-
-    private void GoMigrationCenter(object sender, RoutedEventArgs e)
-    {
-        MainTabs.SelectedIndex = 2;
-    }
-
-    private void DragWindow(object sender, MouseButtonEventArgs e)
-    {
-        if (e.ChangedButton != MouseButton.Left)
+        finally
         {
-            return;
-        }
-
-        try
-        {
-            DragMove();
-        }
-        catch
-        {
-            // 某些触控板/双击场景下 DragMove 可能抛异常，忽略即可，避免影响主流程。
+            _vm.IsBusy = false;
         }
     }
 
-    private void MinimizeWindow(object sender, RoutedEventArgs e)
+    private void OnCleanupSelectionChanged(object sender, RoutedEventArgs e)
+        => _vm.UpdateCleanupSelectionSummary(_orchestrator.Formatter);
+
+    private async void OnExecuteCleanupClick(object sender, RoutedEventArgs e)
     {
-        WindowState = WindowState.Minimized;
-    }
-
-    private void ToggleMaximizeWindow(object sender, RoutedEventArgs e)
-    {
-        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
-    }
-
-    private void CloseWindow(object sender, RoutedEventArgs e)
-    {
-        Close();
-    }
-
-    private async void ExecuteSelectedCleanup(object sender, RoutedEventArgs e)
-    {
-        var viewModel = CurrentViewModel;
-        if (viewModel is null)
-        {
-            return;
-        }
-
-        var selectedItems = viewModel.Cleanup.Candidates
-            .Where(item => item.IsSelected)
-            .ToList();
-        var selected = selectedItems.Select(item => item.FullPath).ToList();
-
+        if (_vm.IsBusy) return;
+        var selected = _vm.CleanupCandidates.Where(c => c.IsSelected).Select(c => c.Raw).ToList();
         if (selected.Count == 0)
         {
-            ShowSafeMessage("一键清理", "当前没有选中的可清理文件。", MessageBoxImage.Information);
+            MessageBox.Show(this, "请至少勾选一项可清理缓存。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
-        var selectedBytes = selectedItems.Sum(item => item.SizeBytes);
+        var estSize = _orchestrator.Formatter.FormatBytes(selected.Sum(x => x.SizeBytes));
+        var modeDesc = _vm.EmptyRecycleBinAfterClean
+            ? "移入回收站后自动清空回收站（立即释放磁盘空间）"
+            : "仅移入回收站（清空回收站前不释放 C 盘可用空间）";
+
         var confirm = MessageBox.Show(
             this,
-            $"即将把 {selected.Count} 个文件移入回收站，预计释放 {_formatter.FormatBytes(selectedBytes)}。\n\n不会直接永久删除，但占用中的文件可能处理失败。确定继续吗？",
-            "确认清理",
+            $"确认清理选中的 {selected.Count} 个项目（预计 {estSize}）？\n\n处理方式：{modeDesc}\n每项清理前都会经过本地安全红线二次校验，并实测清理前后真实空间。",
+            "确认安全清理",
             MessageBoxButton.YesNo,
-            MessageBoxImage.Warning);
+            MessageBoxImage.Question);
 
-        if (confirm != MessageBoxResult.Yes)
-        {
-            return;
-        }
+        if (confirm != MessageBoxResult.Yes) return;
 
-        try
+        _vm.IsBusy = true;
+        _vm.BusyMessage = "正在执行安全清理并实测核验...";
+        var progress = new Progress<ScanProgressDto>(p =>
         {
-            viewModel.Cleanup.SetStatus("正在清理选中文件，请稍候。");
-            var result = await Task.Run(() => _cleanupService.DeleteCandidates(selected));
-            ShowSafeMessage("一键清理", result, MessageBoxImage.Information);
-            await RefreshCleanupCandidatesAsync();
-            await ReloadAsync();
-            MainTabs.SelectedIndex = 3;
-        }
-        catch (Exception ex)
-        {
-            viewModel.Cleanup.SetStatus($"清理失败：{ex.Message}");
-            ShowSafeMessage("清理失败", ex.Message, MessageBoxImage.Error);
-        }
-    }
-
-    private async void ExecuteMigration(object sender, RoutedEventArgs e)
-    {
-        if (sender is not FrameworkElement { DataContext: MigrationCandidateViewModel candidateViewModel })
-        {
-            return;
-        }
-
-        if (!candidateViewModel.CanExecuteCopy)
-        {
-            ShowSafeMessage("迁移不可执行", candidateViewModel.OperationHint, MessageBoxImage.Information);
-            return;
-        }
-
-        var confirm = ConfirmMigrationAction(
-            "确认复制迁移",
-            "即将把该目录复制到目标路径。复制阶段不会删除原目录，复制校验通过后才允许切换联接。",
-            candidateViewModel);
-        if (!confirm)
-        {
-            return;
-        }
-
-        var executor = new MigrationExecutorService(
-            new MigrationRecordStore(),
-            new MigrationRollbackStore(),
-            new MigrationPrecheckService());
-        var candidate = candidateViewModel.ToDto();
+            _vm.BusyMessage = p.Stage;
+            _vm.BusyPercent = p.Percent;
+        });
 
         try
         {
-            var result = await Task.Run(() => executor.ExecuteCopy(candidate));
-            ShowSafeMessage(result.Success ? "迁移完成" : "迁移结果", BuildMigrationDetail(result), result.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
-            await ReloadAsync();
-            MainTabs.SelectedIndex = 2;
+            var result = await _orchestrator.Cleanup.ExecuteCleanupAsync(selected, _vm.EmptyRecycleBinAfterClean, progress);
+            _vm.CleanupBannerText = result.Summary;
+
+            var detailLines = string.Join("\n", result.Outcomes.Take(10).Select(o => $"• {o.Name}：{o.Message}"));
+            MessageBox.Show(this, $"{result.Summary}\n\n{detailLines}", "实测清理报告", MessageBoxButton.OK, MessageBoxImage.Information);
+
+            var refreshed = await _orchestrator.Cleanup.ScanCandidatesAsync();
+            _vm.ApplyCleanupCandidates(refreshed, _orchestrator.Formatter);
         }
         catch (Exception ex)
         {
-            ShowSafeMessage("迁移失败", ex.Message, MessageBoxImage.Error);
+            MessageBox.Show(this, $"清理失败：{ex.Message}", "清理错误", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            _vm.IsBusy = false;
         }
     }
 
-    private async void SwitchMigration(object sender, RoutedEventArgs e)
+    private async void OnArchiveDesktopClick(object sender, RoutedEventArgs e)
+        => await RunArchiveAsync("桌面", Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
+
+    private async void OnArchiveDownloadsClick(object sender, RoutedEventArgs e)
+        => await RunArchiveAsync("下载", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"));
+
+    private async Task RunArchiveAsync(string label, string folder)
     {
-        if (sender is not FrameworkElement { DataContext: MigrationCandidateViewModel candidateViewModel })
-        {
-            return;
-        }
+        if (_vm.IsBusy) return;
+        var targetDrive = string.IsNullOrWhiteSpace(_vm.SelectedTargetDrive)
+            ? _orchestrator.Platform.GetPreferredTargetDriveRoot()
+            : _vm.SelectedTargetDrive;
 
-        if (!candidateViewModel.CanSwitch)
+        if (string.IsNullOrWhiteSpace(targetDrive))
         {
-            ShowSafeMessage("切换不可执行", candidateViewModel.OperationHint, MessageBoxImage.Information);
-            return;
-        }
-
-        var confirm = ConfirmMigrationAction(
-            "确认切换联接",
-            "即将把原目录重命名为备份目录，并在原路径创建目录联接。请先确认对应软件已退出，且复制结果已核对。",
-            candidateViewModel,
-            MessageBoxImage.Warning);
-        if (!confirm)
-        {
-            return;
-        }
-
-        var switcher = new MigrationSwitchService();
-        var candidate = candidateViewModel.ToDto();
-
-        try
-        {
-            var result = await Task.Run(() => switcher.SwitchToJunction(candidate));
-            var detail = $"{result.Message}\n\n原路径：{result.SourcePath}\n目标路径：{result.TargetPath}\n备份路径：{result.BackupPath}";
-            ShowSafeMessage(result.Success ? "切换完成" : "切换结果", detail, result.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
-            await ReloadAsync();
-            MainTabs.SelectedIndex = 2;
-        }
-        catch (Exception ex)
-        {
-            ShowSafeMessage("切换失败", ex.Message, MessageBoxImage.Error);
-        }
-    }
-
-    private async void RollbackMigration(object sender, RoutedEventArgs e)
-    {
-        if (sender is not FrameworkElement { DataContext: MigrationCandidateViewModel candidateViewModel })
-        {
-            return;
-        }
-
-        if (!candidateViewModel.CanRollback)
-        {
-            ShowSafeMessage("回滚不可执行", candidateViewModel.OperationHint, MessageBoxImage.Information);
-            return;
-        }
-
-        var confirm = ConfirmMigrationAction(
-            "确认回滚原目录",
-            "即将删除原路径处的联接，并把备份目录恢复回原路径。若当前原路径不是联接，程序会拒绝自动回滚。",
-            candidateViewModel,
-            MessageBoxImage.Warning);
-        if (!confirm)
-        {
-            return;
-        }
-
-        var rollback = new MigrationRollbackExecutorService();
-        var candidate = candidateViewModel.ToDto();
-
-        try
-        {
-            var result = await Task.Run(() => rollback.Restore(candidate));
-            ShowSafeMessage(result.Success ? "回滚完成" : "回滚结果", result.Message, result.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
-            await ReloadAsync();
-            MainTabs.SelectedIndex = 2;
-        }
-        catch (Exception ex)
-        {
-            ShowSafeMessage("回滚失败", ex.Message, MessageBoxImage.Error);
-        }
-    }
-
-    private async void RunCleanupAction(object sender, RoutedEventArgs e)
-    {
-        if (sender is not FrameworkElement { DataContext: CleanupItemViewModel item })
-        {
+            MessageBox.Show(this, "未检测到可用的非系统盘，无法执行归档。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
         var confirm = MessageBox.Show(
             this,
-            BuildCleanupConfirmText(item.Title),
-            item.Title,
+            $"将扫描「{label}」顶层中超过 90 天未修改且 ≥ 100 MB 的文件，复制并校验后迁出到 {targetDrive}PanGuardianArchive\\{label}。\n\n确定继续吗？",
+            $"确认归档{label}",
             MessageBoxButton.YesNo,
-            MessageBoxImage.Warning);
+            MessageBoxImage.Question);
 
-        if (confirm != MessageBoxResult.Yes)
+        if (confirm != MessageBoxResult.Yes) return;
+
+        _vm.IsBusy = true;
+        _vm.BusyMessage = $"正在安全归档{label}旧大文件...";
+        try
         {
+            var res = await _orchestrator.Cleanup.ArchiveFolderOldFilesAsync(label, folder, targetDrive, minAgeDays: 90, minSizeBytes: 100L * 1024 * 1024);
+            MessageBox.Show(this, res.Summary, "归档结果", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        finally
+        {
+            _vm.IsBusy = false;
+        }
+    }
+
+    private void OnPreviewAiMetadataClick(object sender, RoutedEventArgs e)
+    {
+        if (_vm.SelectedDirectory is null)
+        {
+            MessageBox.Show(this, "请先在左侧列表选择一个目录。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
+        var meta = _orchestrator.AiAdvisor.CollectMetadata(_vm.SelectedDirectory.FullPath, _vm.AiMaskUserPaths);
+        _vm.AiMetadataPreview = _orchestrator.AiAdvisor.BuildPromptPreview(meta);
+    }
+
+    private async void OnRunAiDiagnosisClick(object sender, RoutedEventArgs e)
+    {
+        if (_vm.IsBusy) return;
+        if (_vm.SelectedDirectory is null)
+        {
+            MessageBox.Show(this, "请先在左侧列表选择一个目录。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var cfg = BuildCurrentAiConfigFromUi();
+        if (!cfg.IsConfigured)
+        {
+            MessageBox.Show(this, "请先到“设置与 API 配置”填写 Base URL、API Key 和 Model。", "未配置 AI", MessageBoxButton.OK, MessageBoxImage.Information);
+            _vm.ActiveSectionIndex = 4;
+            return;
+        }
+
+        _vm.IsBusy = true;
+        _vm.BusyMessage = $"正在采集脱敏元数据并调用 AI 诊断：{_vm.SelectedDirectory.Name}...";
         try
         {
-            CurrentViewModel?.Cleanup.SetStatus($"正在执行：{item.Title}，请稍候。");
-            var message = await Task.Run(() => item.Title switch
+            var diag = await _orchestrator.AiAdvisor.DiagnoseDirectoryAsync(_vm.SelectedDirectory.FullPath, cfg);
+            if (!string.IsNullOrWhiteSpace(diag.RawRequestPreview))
             {
-                "临时文件" => _cleanupService.CleanTempFiles(),
-                "下载目录旧文件" => _cleanupService.ArchiveOldFiles(
-                    "下载目录",
-                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"),
-                    Path.Combine(@"D:\PanGuardianData\FileArchive", "Downloads")),
-                "图片目录旧文件" => _cleanupService.ArchiveOldFiles(
-                    "图片目录",
-                    Environment.GetFolderPath(Environment.SpecialFolder.MyPictures),
-                    Path.Combine(@"D:\PanGuardianData\FileArchive", "Pictures")),
-                "文档目录旧文件" => _cleanupService.ArchiveOldFiles(
-                    "文档目录",
-                    Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-                    Path.Combine(@"D:\PanGuardianData\FileArchive", "Documents")),
-                "桌面归档" => _cleanupService.ArchiveDesktopLargeFiles(),
-                _ => "当前没有可执行动作。"
-            });
+                _vm.AiMetadataPreview = diag.RawRequestPreview;
+            }
 
-            ShowSafeMessage(item.Title, message, MessageBoxImage.Information);
-            CurrentViewModel?.Cleanup.SetStatus(message);
-            await ReloadAsync();
+            if (!diag.Success)
+            {
+                _vm.AiResultHeader = "诊断失败";
+                _vm.AiResultRiskBadge = "错误";
+                _vm.AiResultBody = diag.ErrorMessage;
+                _vm.AiSafetyGuardNote = string.Empty;
+                return;
+            }
+
+            _vm.AiResultHeader = $"{diag.Classification}（{_vm.SelectedDirectory.Name}）";
+            _vm.AiResultRiskBadge = diag.OverriddenBySafetyGuard
+                ? $"红线修正 → {diag.FinalRiskLevel}"
+                : $"风险：{diag.FinalRiskLevel}";
+
+            var safeSubs = diag.SafeToCleanSubpaths.Count == 0 ? "无" : string.Join("、", diag.SafeToCleanSubpaths);
+            var keepSubs = diag.MustKeepSubpaths.Count == 0 ? "无" : string.Join("、", diag.MustKeepSubpaths);
+
+            _vm.AiResultBody = $"摘要：{diag.Summary}\n\n建议动作：{diag.RecommendedAction}\n\n可安全清理子目录：{safeSubs}\n必须保留项：{keepSubs}";
+            _vm.AiSafetyGuardNote = diag.SafetyGuardNote;
         }
-        catch (Exception ex)
+        finally
         {
-            CurrentViewModel?.Cleanup.SetStatus($"执行失败：{ex.Message}");
-            ShowSafeMessage($"{item.Title}失败", ex.Message, MessageBoxImage.Error);
+            _vm.IsBusy = false;
         }
     }
 
-    private async Task RefreshCleanupCandidatesAsync()
+    private async void OnTargetDriveChanged(object sender, SelectionChangedEventArgs e)
     {
-        var refreshed = await Task.Run(_cleanupService.ScanCleanupCandidates);
-        CurrentViewModel?.Cleanup.SetCandidates(refreshed, _formatter);
+        if (!_initialized || _vm.IsBusy || string.IsNullOrWhiteSpace(_vm.SelectedTargetDrive)) return;
+        await RefreshMigrationAsync();
     }
 
-    private bool ConfirmMigrationAction(string title, string description, MigrationCandidateViewModel candidate, MessageBoxImage icon = MessageBoxImage.Question)
+    private async void OnRefreshMigrationClick(object sender, RoutedEventArgs e) => await RefreshMigrationAsync();
+
+    private async Task RefreshMigrationAsync()
     {
-        var message = $"{description}\n\n项目：{candidate.DisplayName}\n源路径：{candidate.SourcePath}\n目标路径：{candidate.SuggestedTargetPath}\n大小：{candidate.SizeText}\n\n确定继续吗？";
-        return MessageBox.Show(this, message, title, MessageBoxButton.YesNo, icon) == MessageBoxResult.Yes;
+        var plan = await Task.Run(() => _orchestrator.MigrationPlanner.BuildPlan(_vm.SelectedTargetDrive));
+        _vm.ApplyMigrationPlan(plan, _orchestrator.Formatter);
     }
 
-    private static string BuildMigrationDetail(MigrationExecutionResultDto result)
+    private async void OnMigrationCopyClick(object sender, RoutedEventArgs e)
     {
-        var formatter = new ByteSizeFormatter();
-        return $"{result.Message}\n\n源文件数：{result.SourceFileCount}\n目标文件数：{result.TargetFileCount}\n源大小：{formatter.FormatBytes(result.SourceBytes)}\n目标大小：{formatter.FormatBytes(result.TargetBytes)}";
-    }
+        if (_vm.IsBusy || sender is not FrameworkElement { DataContext: MigrationRowViewModel row }) return;
 
-    private static string BuildCleanupConfirmText(string title)
-    {
-        return title switch
+        var confirm = MessageBox.Show(
+            this,
+            $"第一步：安全复制并校验（不会删除原目录）\n\n项目：{row.DisplayName}\n源：{row.SourcePath}\n目标：{row.TargetPath}\n\n请确保 {row.AppName} 已完全退出。确定继续？",
+            "确认复制迁移",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+        if (confirm != MessageBoxResult.Yes) return;
+
+        _vm.IsBusy = true;
+        _vm.BusyMessage = $"正在复制并校验：{row.DisplayName}...";
+        try
         {
-            "临时文件" => "即将扫描系统临时目录，并把能处理的文件移动到回收站。占用中或无权限文件会跳过。确定继续吗？",
-            "桌面归档" => "即将把桌面上超过 3 个月未修改且大于 200 MB 的文件移动到 D:\\PanGuardianData\\DesktopArchive。确定继续吗？",
-            _ => "即将把符合条件的旧文件移动到 D:\\PanGuardianData\\FileArchive 归档目录。确定继续吗？"
-        };
+            var res = await Task.Run(() => _orchestrator.MigrationExecutor.ExecuteCopy(row.Raw));
+            MessageBox.Show(this, res.Message, res.Success ? "复制校验通过" : "复制未通过", MessageBoxButton.OK, res.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            await RefreshMigrationAsync();
+        }
+        finally
+        {
+            _vm.IsBusy = false;
+        }
     }
 
-    private void ShowSafeMessage(string title, string message, MessageBoxImage icon)
+    private async void OnMigrationSwitchClick(object sender, RoutedEventArgs e)
     {
-        MessageBox.Show(this, string.IsNullOrWhiteSpace(message) ? "操作已结束，但没有返回详细信息。" : message, title, MessageBoxButton.OK, icon);
+        if (_vm.IsBusy || sender is not FrameworkElement { DataContext: MigrationRowViewModel row }) return;
+
+        var confirm = MessageBox.Show(
+            this,
+            $"第二步：切换原生 NTFS 目录联接\n\n原目录将重命名为 .pangd.backup 保留作回滚点，并在原路径建立联接指向 {row.TargetPath}。\n请再次确认 {row.AppName} 已完全退出！",
+            "确认切换联接",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+        if (confirm != MessageBoxResult.Yes) return;
+
+        _vm.IsBusy = true;
+        _vm.BusyMessage = $"正在切换目录联接：{row.DisplayName}...";
+        try
+        {
+            var res = await Task.Run(() => _orchestrator.MigrationSwitcher.SwitchToJunction(row.Raw));
+            MessageBox.Show(this, $"{res.Message}\n\n备份路径：{res.BackupPath}", res.Success ? "切换成功" : "切换失败", MessageBoxButton.OK, res.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            await RefreshMigrationAsync();
+        }
+        finally
+        {
+            _vm.IsBusy = false;
+        }
+    }
+
+    private async void OnMigrationRollbackClick(object sender, RoutedEventArgs e)
+    {
+        if (_vm.IsBusy || sender is not FrameworkElement { DataContext: MigrationRowViewModel row }) return;
+
+        var confirm = MessageBox.Show(
+            this,
+            $"确认移除目录联接并将备份恢复至原路径？\n\n请确保 {row.AppName} 已退出。",
+            "确认回滚",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+        if (confirm != MessageBoxResult.Yes) return;
+
+        _vm.IsBusy = true;
+        _vm.BusyMessage = $"正在回滚恢复：{row.DisplayName}...";
+        try
+        {
+            var res = await Task.Run(() => _orchestrator.MigrationRollback.Restore(row.Raw));
+            MessageBox.Show(this, res.Message, res.Success ? "回滚成功" : "回滚失败", MessageBoxButton.OK, res.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            await RefreshMigrationAsync();
+        }
+        finally
+        {
+            _vm.IsBusy = false;
+        }
+    }
+
+    private AiConfigDto BuildCurrentAiConfigFromUi() => new()
+    {
+        BaseUrl = _vm.AiBaseUrl.Trim(),
+        Model = _vm.AiModel.Trim(),
+        ApiKey = ApiKeyBox.Password.Trim(),
+        MaskUserPaths = _vm.AiMaskUserPaths
+    };
+
+    private void OnSaveAiConfigClick(object sender, RoutedEventArgs e)
+    {
+        var cfg = BuildCurrentAiConfigFromUi();
+        _orchestrator.AiConfigStore.Save(cfg);
+        _vm.AiConfigStatusText = cfg.IsConfigured
+            ? "已通过 Windows DPAPI 加密保存配置。"
+            : "已保存配置（API Key 为空，AI 诊断处于关闭状态）。";
+    }
+
+    private async void OnTestAiConfigClick(object sender, RoutedEventArgs e)
+    {
+        if (_vm.IsBusy) return;
+        var cfg = BuildCurrentAiConfigFromUi();
+        _vm.IsBusy = true;
+        _vm.BusyMessage = "正在测试 OpenAI 兼容接口连通性...";
+        try
+        {
+            var res = await _orchestrator.AiAdvisor.TestConnectionAsync(cfg);
+            _vm.AiConfigStatusText = res.Message;
+            MessageBox.Show(this, res.Message, res.Success ? "连接成功" : "连接失败", MessageBoxButton.OK, res.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        }
+        finally
+        {
+            _vm.IsBusy = false;
+        }
     }
 }

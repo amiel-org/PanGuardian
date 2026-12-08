@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Windows;
 using System.Windows.Media;
 
@@ -6,143 +5,82 @@ namespace PanGuardian.App.Controls;
 
 public sealed class DiskRingControl : FrameworkElement
 {
-    public static readonly DependencyProperty UsedPercentProperty =
-        DependencyProperty.Register(
-            nameof(UsedPercent),
-            typeof(double),
-            typeof(DiskRingControl),
-            new FrameworkPropertyMetadata(0d, FrameworkPropertyMetadataOptions.AffectsRender));
+    public static readonly DependencyProperty PercentageProperty = DependencyProperty.Register(
+        nameof(Percentage), typeof(double), typeof(DiskRingControl),
+        new FrameworkPropertyMetadata(0.0, FrameworkPropertyMetadataOptions.AffectsRender));
 
-    public static readonly DependencyProperty PrimaryTextProperty =
-        DependencyProperty.Register(
-            nameof(PrimaryText),
-            typeof(string),
-            typeof(DiskRingControl),
-            new FrameworkPropertyMetadata(string.Empty, FrameworkPropertyMetadataOptions.AffectsRender));
+    public static readonly DependencyProperty AccentBrushProperty = DependencyProperty.Register(
+        nameof(AccentBrush), typeof(Brush), typeof(DiskRingControl),
+        new FrameworkPropertyMetadata(new SolidColorBrush(Color.FromRgb(37, 99, 235)), FrameworkPropertyMetadataOptions.AffectsRender));
 
-    public static readonly DependencyProperty SecondaryTextProperty =
-        DependencyProperty.Register(
-            nameof(SecondaryText),
-            typeof(string),
-            typeof(DiskRingControl),
-            new FrameworkPropertyMetadata(string.Empty, FrameworkPropertyMetadataOptions.AffectsRender));
+    public static readonly DependencyProperty TrackBrushProperty = DependencyProperty.Register(
+        nameof(TrackBrush), typeof(Brush), typeof(DiskRingControl),
+        new FrameworkPropertyMetadata(new SolidColorBrush(Color.FromRgb(226, 232, 240)), FrameworkPropertyMetadataOptions.AffectsRender));
 
-    public double UsedPercent
+    public double Percentage
     {
-        get => (double)GetValue(UsedPercentProperty);
-        set => SetValue(UsedPercentProperty, value);
+        get => (double)GetValue(PercentageProperty);
+        set => SetValue(PercentageProperty, value);
     }
 
-    public string PrimaryText
+    public Brush AccentBrush
     {
-        get => (string)GetValue(PrimaryTextProperty);
-        set => SetValue(PrimaryTextProperty, value);
+        get => (Brush)GetValue(AccentBrushProperty);
+        set => SetValue(AccentBrushProperty, value);
     }
 
-    public string SecondaryText
+    public Brush TrackBrush
     {
-        get => (string)GetValue(SecondaryTextProperty);
-        set => SetValue(SecondaryTextProperty, value);
+        get => (Brush)GetValue(TrackBrushProperty);
+        set => SetValue(TrackBrushProperty, value);
     }
 
     protected override void OnRender(DrawingContext dc)
     {
         base.OnRender(dc);
+        var size = Math.Min(ActualWidth, ActualHeight);
+        if (size <= 16) return;
 
-        var width = ActualWidth;
-        var height = ActualHeight;
-        if (width <= 0 || height <= 0)
-        {
-            return;
-        }
+        const double thickness = 14.0;
+        var radius = (size - thickness) / 2.0;
+        var center = new Point(ActualWidth / 2.0, ActualHeight / 2.0);
 
-        var dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
-        var size = Math.Min(width, height);
-        var center = new Point(width / 2, height / 2);
-        var radius = size / 2 - 18;
-        var used = Math.Clamp(UsedPercent, 0, 100);
-
-        var trackPen = new Pen(new SolidColorBrush(Color.FromRgb(231, 237, 245)), 15)
-        {
-            StartLineCap = PenLineCap.Round,
-            EndLineCap = PenLineCap.Round
-        };
+        var trackPen = new Pen(TrackBrush, thickness) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round };
         dc.DrawEllipse(null, trackPen, center, radius, radius);
 
-        var usedColor = used >= 92
-            ? Color.FromRgb(209, 52, 56)
-            : Color.FromRgb(0, 120, 212);
+        var pct = Math.Clamp(Percentage, 0, 100);
+        if (pct <= 0.1) return;
 
-        DrawArc(dc, center, radius, -90, 360 * used / 100, usedColor, 15, 1);
-        DrawArc(dc, center, radius - 26, -90, 360, Color.FromArgb(70, 0, 120, 212), 1.1, 0.55);
-        DrawArc(dc, center, radius + 18, -74, 108, Color.FromArgb(80, 0, 166, 166), 2, 0.45);
+        var brush = pct >= 88
+            ? new SolidColorBrush(Color.FromRgb(220, 38, 38))
+            : pct >= 75
+                ? new SolidColorBrush(Color.FromRgb(217, 119, 6))
+                : AccentBrush;
 
-        for (var i = 0; i < 48; i++)
+        var accentPen = new Pen(brush, thickness) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round };
+        if (pct >= 99.9)
         {
-            var angle = -90 + i * 7.5;
-            var inner = radius - 9;
-            var outer = radius + 4;
-            var pen = i / 48d * 100 <= used
-                ? new Pen(new SolidColorBrush(Color.FromArgb(105, usedColor.R, usedColor.G, usedColor.B)), 1)
-                : new Pen(new SolidColorBrush(Color.FromArgb(90, 203, 213, 225)), 1);
-            dc.DrawLine(pen, PointOnCircle(center, inner, angle), PointOnCircle(center, outer, angle));
-        }
-
-        dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(247, 251, 255)), null, center, radius - 51, radius - 51);
-        dc.DrawEllipse(null, new Pen(new SolidColorBrush(Color.FromRgb(220, 234, 247)), 1), center, radius - 52, radius - 52);
-
-        var primary = new FormattedText(
-            PrimaryText,
-            CultureInfo.CurrentUICulture,
-            FlowDirection.LeftToRight,
-            new Typeface(new FontFamily("Microsoft YaHei UI"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal),
-            28,
-            new SolidColorBrush(Color.FromRgb(22, 32, 51)),
-            dpi);
-        dc.DrawText(primary, new Point(center.X - primary.Width / 2, center.Y - 28));
-
-        var secondary = new FormattedText(
-            SecondaryText,
-            CultureInfo.CurrentUICulture,
-            FlowDirection.LeftToRight,
-            new Typeface(new FontFamily("Microsoft YaHei UI"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal),
-            13,
-            new SolidColorBrush(Color.FromRgb(82, 96, 113)),
-            dpi);
-        dc.DrawText(secondary, new Point(center.X - secondary.Width / 2, center.Y + 12));
-    }
-
-    private static void DrawArc(DrawingContext dc, Point center, double radius, double startAngle, double sweepAngle, Color color, double thickness, double opacity)
-    {
-        if (sweepAngle <= 0)
-        {
+            dc.DrawEllipse(null, accentPen, center, radius, radius);
             return;
         }
 
-        var endAngle = startAngle + Math.Min(sweepAngle, 359.9);
-        var start = PointOnCircle(center, radius, startAngle);
-        var end = PointOnCircle(center, radius, endAngle);
-        var geometry = new StreamGeometry();
+        var angleRad = (pct / 100.0) * 2.0 * Math.PI;
+        var startPt = new Point(center.X, center.Y - radius);
+        var endPt = new Point(
+            center.X + radius * Math.Sin(angleRad),
+            center.Y - radius * Math.Cos(angleRad));
 
-        using (var ctx = geometry.Open())
+        var figure = new PathFigure { StartPoint = startPt, IsClosed = false };
+        figure.Segments.Add(new ArcSegment
         {
-            ctx.BeginFigure(start, false, false);
-            ctx.ArcTo(end, new Size(radius, radius), 0, sweepAngle > 180, SweepDirection.Clockwise, true, false);
-        }
+            Point = endPt,
+            Size = new Size(radius, radius),
+            IsLargeArc = pct > 50,
+            SweepDirection = SweepDirection.Clockwise
+        });
 
-        geometry.Freeze();
-        var brush = new SolidColorBrush(color) { Opacity = opacity };
-        var pen = new Pen(brush, thickness)
-        {
-            StartLineCap = PenLineCap.Round,
-            EndLineCap = PenLineCap.Round
-        };
-        dc.DrawGeometry(null, pen, geometry);
-    }
-
-    private static Point PointOnCircle(Point center, double radius, double angleDegrees)
-    {
-        var radians = angleDegrees * Math.PI / 180;
-        return new Point(center.X + radius * Math.Cos(radians), center.Y + radius * Math.Sin(radians));
+        var geo = new PathGeometry();
+        geo.Figures.Add(figure);
+        dc.DrawGeometry(null, accentPen, geo);
     }
 }
