@@ -1,4 +1,4 @@
-using System.IO;
+using PanGuardian.Adapters.Helpers;
 using PanGuardian.Contracts.Dtos;
 using PanGuardian.Domain.Interfaces;
 
@@ -6,59 +6,88 @@ namespace PanGuardian.Application.Services;
 
 public sealed class MigrationRollbackExecutorService : IMigrationRollbackExecutor
 {
+    private readonly ISystemPlatformService _platformService;
+    private readonly IMigrationStateRepository _stateRepo;
+
+    public MigrationRollbackExecutorService(ISystemPlatformService platformService, IMigrationStateRepository stateRepo)
+    {
+        _platformService = platformService;
+        _stateRepo = stateRepo;
+    }
+
     public MigrationRollbackResultDto Restore(MigrationCandidateDto candidate)
     {
-        var backupPath = candidate.SourcePath + ".pangd.backup";
+        var sourcePath = Path.GetFullPath(candidate.SourcePath);
+        var backupPath = sourcePath + ".pangd.backup";
 
         try
         {
+            if (!_platformService.IsApplicationClosed(candidate.AppName))
+            {
+                return new MigrationRollbackResultDto
+                {
+                    SourcePath = sourcePath,
+                    BackupPath = backupPath,
+                    Success = false,
+                    Message = $"检测到{candidate.AppName}仍在运行，请先退出应用再执行回滚。"
+                };
+            }
+
             if (!Directory.Exists(backupPath))
             {
                 return new MigrationRollbackResultDto
                 {
-                    SourcePath = candidate.SourcePath,
+                    SourcePath = sourcePath,
                     BackupPath = backupPath,
                     Success = false,
-                    Message = "没有找到可恢复的备份目录。"
+                    Message = "未找到对应的备份目录，无法回滚。"
                 };
             }
 
-            if (Directory.Exists(candidate.SourcePath))
+            if (Directory.Exists(sourcePath))
             {
-                var attributes = File.GetAttributes(candidate.SourcePath);
-                var isReparsePoint = attributes.HasFlag(FileAttributes.ReparsePoint);
-
-                if (isReparsePoint)
-                {
-                    Directory.Delete(candidate.SourcePath);
-                }
-                else
+                if (!DirectoryMeasureHelper.IsReparsePoint(sourcePath))
                 {
                     return new MigrationRollbackResultDto
                     {
-                        SourcePath = candidate.SourcePath,
+                        SourcePath = sourcePath,
                         BackupPath = backupPath,
                         Success = false,
-                        Message = "当前原路径不是联接目录，无法自动回滚。"
+                        Message = "当前原路径不是目录联接，为防止误删真实数据已拒绝自动回滚。"
                     };
                 }
+
+                Directory.Delete(sourcePath);
             }
 
-            Directory.Move(backupPath, candidate.SourcePath);
+            Directory.Move(backupPath, sourcePath);
+
+            _stateRepo.UpsertState(new MigrationStateRecordDto
+            {
+                AppName = candidate.AppName,
+                DisplayName = candidate.DisplayName,
+                SourcePath = sourcePath,
+                TargetPath = candidate.SuggestedTargetPath,
+                BackupPath = backupPath,
+                State = "RolledBack",
+                Success = true,
+                Message = "已成功回滚至原目录。",
+                UpdatedAtUtc = DateTime.UtcNow
+            });
 
             return new MigrationRollbackResultDto
             {
-                SourcePath = candidate.SourcePath,
+                SourcePath = sourcePath,
                 BackupPath = backupPath,
                 Success = true,
-                Message = "已恢复原目录。"
+                Message = "已移除目录联接并恢复原目录。"
             };
         }
         catch (Exception ex)
         {
             return new MigrationRollbackResultDto
             {
-                SourcePath = candidate.SourcePath,
+                SourcePath = sourcePath,
                 BackupPath = backupPath,
                 Success = false,
                 Message = $"回滚失败：{ex.Message}"

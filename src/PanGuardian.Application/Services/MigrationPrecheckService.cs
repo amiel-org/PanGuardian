@@ -1,5 +1,4 @@
-using System.Diagnostics;
-using System.IO;
+using PanGuardian.Adapters.Helpers;
 using PanGuardian.Contracts.Dtos;
 using PanGuardian.Domain.Interfaces;
 
@@ -7,11 +6,26 @@ namespace PanGuardian.Application.Services;
 
 public sealed class MigrationPrecheckService : IMigrationPrechecker
 {
+    private const long MinSafetyBufferBytes = 1024L * 1024 * 1024;
+    private readonly ISystemPlatformService _platformService;
+    private readonly IStorageFormatter _formatter;
+
+    public MigrationPrecheckService(ISystemPlatformService platformService, IStorageFormatter formatter)
+    {
+        _platformService = platformService;
+        _formatter = formatter;
+    }
+
     public MigrationPrecheckResultDto Check(MigrationCandidateDto candidate)
     {
+        if (candidate.IsProtected)
+        {
+            return Fail(candidate, "该目录属于受保护区域（如聊天数据库或业务文档），禁止迁移。");
+        }
+
         if (string.IsNullOrWhiteSpace(candidate.SourcePath) || string.IsNullOrWhiteSpace(candidate.SuggestedTargetPath))
         {
-            return BuildFailure(candidate, "源路径或目标路径为空，无法执行预检查。", 0, 0, false, false, true);
+            return Fail(candidate, "源路径或目标路径为空。");
         }
 
         string sourcePath;
@@ -23,204 +37,119 @@ public sealed class MigrationPrecheckService : IMigrationPrechecker
         }
         catch (Exception ex)
         {
-            return BuildFailure(candidate, $"路径格式无效：{ex.Message}", 0, 0, false, false, true);
+            return Fail(candidate, $"路径格式无效：{ex.Message}");
         }
 
         if (PathsEqual(sourcePath, targetPath))
         {
-            return BuildFailure(candidate, "源路径与目标路径相同，当前不会执行复制。", candidate.SizeBytes, 0, false, false, true);
+            return Fail(candidate, "源路径与目标路径相同。");
         }
 
         if (IsNestedPath(sourcePath, targetPath) || IsNestedPath(targetPath, sourcePath))
         {
-            return BuildFailure(candidate, "源路径与目标路径存在包含关系，当前不会执行复制，以免形成递归拷贝。", candidate.SizeBytes, 0, false, false, true);
+            return Fail(candidate, "源路径与目标路径存在包含关系，已拦截以防递归复制。");
         }
 
         if (!Directory.Exists(sourcePath))
         {
-            return BuildFailure(candidate, "源目录不存在。", 0, 0, false, false, true);
+            return Fail(candidate, "源目录不存在。");
         }
 
-        if (IsReparsePoint(sourcePath))
+        if (DirectoryMeasureHelper.IsReparsePoint(sourcePath))
         {
-            return BuildFailure(candidate, "当前原路径已经是联接目录，无需再次复制。", candidate.SizeBytes, 0, false, false, true);
+            return Fail(candidate, "源目录已经是目录联接，无需重复迁移。");
         }
 
-        var requiredBytes = Math.Max(candidate.SizeBytes, 0);
-        var targetRoot = Path.GetPathRoot(targetPath) ?? @"C:\";
+        var requiredBytes = Math.Max(0, candidate.SizeBytes > 0 ? candidate.SizeBytes : DirectoryMeasureHelper.Measure(sourcePath).TotalBytes);
+        var requiredWithBuffer = (long)(requiredBytes * 1.1) + MinSafetyBufferBytes;
 
-        DriveInfo drive;
-        try
-        {
-            drive = new DriveInfo(targetRoot);
-        }
-        catch (Exception ex)
-        {
-            return BuildFailure(candidate, $"无法访问目标盘：{ex.Message}", requiredBytes, 0, false, false, true);
-        }
-
+        var targetRoot = Path.GetPathRoot(targetPath) ?? string.Empty;
+        bool isNtfs = true;
         long availableBytes;
         try
         {
+            var drive = new DriveInfo(targetRoot);
+            if (!drive.IsReady)
+            {
+                return Fail(candidate, $"目标盘 {targetRoot} 未就绪。");
+            }
+
             availableBytes = drive.AvailableFreeSpace;
+            if (OperatingSystem.IsWindows())
+            {
+                isNtfs = string.Equals(drive.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase);
+            }
         }
         catch (Exception ex)
         {
-            return BuildFailure(candidate, $"无法读取目标盘剩余空间：{ex.Message}", requiredBytes, 0, false, false, true);
+            return Fail(candidate, $"无法读取目标盘信息：{ex.Message}");
         }
 
-        var hasEnoughSpace = availableBytes >= requiredBytes;
-
-        bool targetPathAccessible;
-        var targetIsEmptyOrMissing = CheckTargetIsEmptyOrMissing(targetPath, out targetPathAccessible);
-        if (!targetPathAccessible)
+        var hasEnoughSpace = availableBytes >= requiredWithBuffer;
+        var targetEmptyOrMissing = CheckTargetEmptyOrMissing(targetPath, out var targetAccessible);
+        if (!targetAccessible)
         {
-            return BuildFailure(candidate, "目标路径无法访问或无法枚举，当前不会自动覆盖。", requiredBytes, availableBytes, hasEnoughSpace, false, true);
+            return Fail(candidate, "无法访问或枚举目标目录。");
         }
 
-        var isAppClosed = IsApplicationClosed(candidate.AppName);
-        var canProceed = !candidate.IsProtected && hasEnoughSpace && targetIsEmptyOrMissing && isAppClosed;
+        var isAppClosed = _platformService.IsApplicationClosed(candidate.AppName);
+        var canProceed = isNtfs && hasEnoughSpace && targetEmptyOrMissing && isAppClosed;
+
         var message = canProceed
-            ? "预检查通过，可以执行安全复制。"
-            : BuildMessage(candidate, hasEnoughSpace, targetIsEmptyOrMissing, isAppClosed, requiredBytes, availableBytes);
+            ? "预检查全部通过（NTFS、空间余量、目标为空、进程已退出），可执行安全复制。"
+            : BuildFailureReason(isNtfs, isAppClosed, hasEnoughSpace, targetEmptyOrMissing, requiredWithBuffer, availableBytes);
 
         return new MigrationPrecheckResultDto
         {
             SourcePath = sourcePath,
             TargetPath = targetPath,
             CanProceed = canProceed,
+            TargetIsNtfs = isNtfs,
             HasEnoughSpace = hasEnoughSpace,
-            TargetIsEmptyOrMissing = targetIsEmptyOrMissing,
+            TargetIsEmptyOrMissing = targetEmptyOrMissing,
             IsAppClosed = isAppClosed,
-            Message = message,
             RequiredBytes = requiredBytes,
-            AvailableBytes = availableBytes
+            RequiredWithBufferBytes = requiredWithBuffer,
+            AvailableBytes = availableBytes,
+            Message = message
         };
     }
 
-    private static MigrationPrecheckResultDto BuildFailure(
-        MigrationCandidateDto candidate,
-        string message,
-        long requiredBytes,
-        long availableBytes,
-        bool hasEnoughSpace,
-        bool targetIsEmptyOrMissing,
-        bool isAppClosed)
+    private string BuildFailureReason(bool isNtfs, bool isAppClosed, bool hasEnoughSpace, bool targetEmpty, long needed, long available)
     {
-        return new MigrationPrecheckResultDto
-        {
-            SourcePath = candidate.SourcePath,
-            TargetPath = candidate.SuggestedTargetPath,
-            CanProceed = false,
-            HasEnoughSpace = hasEnoughSpace,
-            TargetIsEmptyOrMissing = targetIsEmptyOrMissing,
-            IsAppClosed = isAppClosed,
-            Message = message,
-            RequiredBytes = requiredBytes,
-            AvailableBytes = availableBytes
-        };
-    }
-
-    private static bool CheckTargetIsEmptyOrMissing(string targetPath, out bool accessible)
-    {
-        accessible = true;
-        if (!Directory.Exists(targetPath))
-        {
-            return true;
-        }
-
-        try
-        {
-            return !Directory.EnumerateFileSystemEntries(targetPath).Any();
-        }
-        catch
-        {
-            accessible = false;
-            return false;
-        }
-    }
-
-    private static bool IsApplicationClosed(string appName)
-    {
-        var processNames = appName switch
-        {
-            "微信" => new[] { "WeChat", "Weixin" },
-            "企业微信" => new[] { "WXWork", "WXWorkWX", "WeCom" },
-            _ => Array.Empty<string>()
-        };
-
-        return processNames.All(name => !Process.GetProcessesByName(name).Any());
-    }
-
-    private static string BuildMessage(
-        MigrationCandidateDto candidate,
-        bool hasEnoughSpace,
-        bool targetIsEmptyOrMissing,
-        bool isAppClosed,
-        long requiredBytes,
-        long availableBytes)
-    {
-        if (candidate.IsProtected)
-        {
-            return "该目录被标记为受保护，当前版本不会直接迁移。";
-        }
-
-        if (!isAppClosed)
-        {
-            return "检测到微信或企业微信仍在运行，请先退出应用再执行迁移。";
-        }
-
-        if (!hasEnoughSpace)
-        {
-            return $"目标盘空间不足，预计至少需要 {FormatBytes(requiredBytes)}，当前可用 {FormatBytes(availableBytes)}。";
-        }
-
-        if (!targetIsEmptyOrMissing)
-        {
-            return "目标路径已存在内容，当前版本不会覆盖到非空迁移目录。";
-        }
-
+        if (!isAppClosed) return "检测到对应软件仍在运行，请先完全退出后再执行迁移。";
+        if (!isNtfs) return "目标盘不是 NTFS 文件系统，无法创建稳定的目录联接（Junction）。";
+        if (!hasEnoughSpace) return $"目标盘空间不足：含安全余量需 {_formatter.FormatBytes(needed)}，当前可用 {_formatter.FormatBytes(available)}。";
+        if (!targetEmpty) return "目标目录已存在文件，当前版本不会自动覆盖非空目录。";
         return "预检查未通过。";
     }
 
-    private static bool PathsEqual(string left, string right)
+    private static MigrationPrecheckResultDto Fail(MigrationCandidateDto c, string msg) => new()
     {
-        return string.Equals(
+        SourcePath = c.SourcePath,
+        TargetPath = c.SuggestedTargetPath,
+        CanProceed = false,
+        Message = msg
+    };
+
+    private static bool CheckTargetEmptyOrMissing(string targetPath, out bool accessible)
+    {
+        accessible = true;
+        if (!Directory.Exists(targetPath)) return true;
+        try { return !Directory.EnumerateFileSystemEntries(targetPath).Any(); }
+        catch { accessible = false; return false; }
+    }
+
+    internal static bool PathsEqual(string left, string right) =>
+        string.Equals(
             left.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
             right.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
             StringComparison.OrdinalIgnoreCase);
-    }
 
-    private static bool IsNestedPath(string parentPath, string candidatePath)
+    internal static bool IsNestedPath(string parentPath, string candidatePath)
     {
-        var normalizedParent = parentPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        var normalizedCandidate = candidatePath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        return normalizedCandidate.StartsWith(normalizedParent, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool IsReparsePoint(string path)
-    {
-        try
-        {
-            return File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint);
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static string FormatBytes(long bytes)
-    {
-        string[] units = ["B", "KB", "MB", "GB", "TB"];
-        double value = bytes;
-        var unitIndex = 0;
-        while (value >= 1024 && unitIndex < units.Length - 1)
-        {
-            value /= 1024;
-            unitIndex++;
-        }
-
-        return $"{value:0.#} {units[unitIndex]}";
+        var p = parentPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var c = candidatePath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        return c.StartsWith(p, StringComparison.OrdinalIgnoreCase);
     }
 }

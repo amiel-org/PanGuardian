@@ -1,14 +1,16 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net8.0-windows</TargetFramework>
-    <Nullable>enable</Nullable>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <LangVersion>latest</LangVersion>
+    <TargetFramework>net8.0</TargetFramework>
     <AssemblyName>PanGuardian.Application</AssemblyName>
+    <RootNamespace>PanGuardian.Application</RootNamespace>
   </PropertyGroup>
-
   <ItemGroup>
     <ProjectReference Include="..\PanGuardian.Domain\PanGuardian.Domain.csproj" />
     <ProjectReference Include="..\PanGuardian.Contracts\PanGuardian.Contracts.csproj" />
+    <ProjectReference Include="..\PanGuardian.Adapters\PanGuardian.Adapters.csproj" />
+    <ProjectReference Include="..\PanGuardian.Infrastructure\PanGuardian.Infrastructure.csproj" />
+  </ItemGroup>
+  <ItemGroup Label="ExcludeLegacyV1">
+    <Compile Remove="Services\MockScannerService.cs;Services\MigrationRecordStore.cs;Services\MigrationRollbackStore.cs" />
   </ItemGroup>
 </Project>

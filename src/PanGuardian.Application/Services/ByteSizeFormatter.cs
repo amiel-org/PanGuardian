@@ -8,19 +8,22 @@ public sealed class ByteSizeFormatter : IStorageFormatter
 
     public string FormatBytes(long bytes)
     {
-        if (bytes < 0)
-        {
-            return "0 B";
-        }
-
+        if (bytes <= 0) return "0 B";
         double size = bytes;
-        var unitIndex = 0;
-        while (size >= 1024 && unitIndex < Units.Length - 1)
+        var idx = 0;
+        while (size >= 1024 && idx < Units.Length - 1)
         {
             size /= 1024;
-            unitIndex++;
+            idx++;
         }
 
-        return $"{size:0.#} {Units[unitIndex]}";
+        return $"{size:0.##} {Units[idx]}";
+    }
+
+    public string FormatSignedBytes(long bytes)
+    {
+        if (bytes == 0) return "0 B";
+        var prefix = bytes > 0 ? "+" : "-";
+        return prefix + FormatBytes(Math.Abs(bytes));
     }
 }

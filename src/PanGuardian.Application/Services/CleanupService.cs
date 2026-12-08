@@ -1,514 +1,402 @@
-using System.IO;
-using System.Runtime.InteropServices;
+using PanGuardian.Adapters.Helpers;
 using PanGuardian.Contracts.Dtos;
+using PanGuardian.Domain.Interfaces;
 
 namespace PanGuardian.Application.Services;
 
-public sealed class CleanupService
+public sealed class CleanupService : ICleanupService
 {
-    private static readonly TimeSpan OldFileThreshold = TimeSpan.FromDays(90);
-    private const int MaxScanFilesPerRoot = 20_000;
-    private const int MaxQuickCleanFilesPerRoot = 5_000;
-    private const int MaxArchiveCandidates = 50;
-    private const int MaxDirectoriesPerRoot = 5_000;
-    private const long DesktopLargeFileThresholdBytes = 200L * 1024 * 1024;
+    private readonly IReadOnlyList<ISourceAdapter> _adapters;
+    private readonly ISafetyGuard _safetyGuard;
+    private readonly ISystemPlatformService _platformService;
+    private readonly ISnapshotRepository _snapshotRepo;
+    private readonly IStorageFormatter _formatter;
 
-    public IReadOnlyList<CleanupCandidateDto> ScanCleanupCandidates()
+    public CleanupService(
+        IEnumerable<ISourceAdapter> adapters,
+        ISafetyGuard safetyGuard,
+        ISystemPlatformService platformService,
+        ISnapshotRepository snapshotRepo,
+        IStorageFormatter formatter)
     {
-        var results = new List<CleanupCandidateDto>();
-        var cutoff = DateTime.UtcNow.Subtract(OldFileThreshold);
-
-        AddCandidates(results, "临时文件", Path.GetTempPath(), cutoff);
-        AddCandidates(results, "下载目录", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"), cutoff);
-        AddCandidates(results, "图片目录", Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), cutoff);
-        AddCandidates(results, "文档目录", Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), cutoff);
-
-        return results
-            .OrderByDescending(item => item.SizeBytes)
-            .Take(500)
-            .ToList();
+        _adapters = adapters.OrderBy(a => a.Priority).ToList();
+        _safetyGuard = safetyGuard;
+        _platformService = platformService;
+        _snapshotRepo = snapshotRepo;
+        _formatter = formatter;
     }
 
-    public string DeleteCandidates(IEnumerable<string> filePaths)
+    public Task<IReadOnlyList<CleanupCandidateDto>> ScanCandidatesAsync(CancellationToken cancellationToken = default)
     {
-        long deletedBytes = 0;
-        var deletedFiles = 0;
-        var skippedFiles = 0;
-        var failedFiles = 0;
-
-        foreach (var path in filePaths.Where(path => !string.IsNullOrWhiteSpace(path)).Distinct(StringComparer.OrdinalIgnoreCase))
+        return Task.Run<IReadOnlyList<CleanupCandidateDto>>(() =>
         {
-            try
-            {
-                if (!File.Exists(path))
-                {
-                    skippedFiles++;
-                    continue;
-                }
+            var health = _platformService.GetSystemHealth();
+            var list = new List<CleanupCandidateDto>();
 
-                var info = new FileInfo(path);
-                var size = info.Length;
-                SendFileToRecycleBin(path);
-                deletedBytes += size;
-                deletedFiles++;
-            }
-            catch (OperationCanceledException)
+            foreach (var adapter in _adapters)
             {
-                failedFiles++;
+                cancellationToken.ThrowIfCancellationRequested();
+                list.AddRange(adapter.DiscoverCleanupCandidates(health, cancellationToken));
             }
-            catch
-            {
-                failedFiles++;
-            }
-        }
 
-        return BuildDeleteSummary("清理", deletedFiles, deletedBytes, skippedFiles, failedFiles);
+            return list
+                .OrderBy(c => c.Tier)
+                .ThenByDescending(c => c.SizeBytes)
+                .ToList();
+        }, cancellationToken);
     }
 
-    public string CleanTempFiles()
+    public Task<CleanupExecutionResultDto> ExecuteCleanupAsync(
+        IEnumerable<CleanupCandidateDto> selectedCandidates,
+        bool emptyRecycleBinAfter,
+        IProgress<ScanProgressDto>? progress = null,
+        CancellationToken cancellationToken = default)
     {
-        var paths = new[]
+        return Task.Run(() =>
         {
-            Path.GetTempPath(),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Temp"),
-            Path.Combine(Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\", "Windows", "Temp")
-        };
-
-        long deletedBytes = 0;
-        var deletedFiles = 0;
-        var failedFiles = 0;
-        var scannedFiles = 0;
-
-        foreach (var path in paths.Distinct(StringComparer.OrdinalIgnoreCase))
-        {
-            if (!Directory.Exists(path))
+            var items = selectedCandidates.ToList();
+            if (items.Count == 0)
             {
-                continue;
+                return new CleanupExecutionResultDto
+                {
+                    Success = false,
+                    Summary = "未选择任何清理项。"
+                };
             }
 
-            foreach (var file in SafeEnumerateFiles(path, MaxQuickCleanFilesPerRoot))
+            var health = _platformService.GetSystemHealth();
+            var driveAnchor = items[0].FullPath;
+            var driveFreeBefore = _platformService.GetDriveAvailableFreeBytes(driveAnchor);
+
+            var outcomes = new List<CleanupItemOutcomeDto>();
+            var succeeded = 0;
+            var failed = 0;
+            var blocked = 0;
+
+            for (var i = 0; i < items.Count; i++)
             {
-                scannedFiles++;
-                try
+                cancellationToken.ThrowIfCancellationRequested();
+                var item = items[i];
+                progress?.Report(new ScanProgressDto
                 {
-                    if (!File.Exists(file))
+                    Stage = $"正在处理 ({i + 1}/{items.Count})：{item.Name}",
+                    CurrentPath = item.FullPath,
+                    CompletedSteps = i,
+                    TotalSteps = items.Count
+                });
+
+                if (item.IsDismAction)
+                {
+                    if (health.IsAnyRebootPending)
                     {
+                        blocked++;
+                        outcomes.Add(new CleanupItemOutcomeDto
+                        {
+                            Name = item.Name,
+                            Path = item.FullPath,
+                            Success = false,
+                            BlockedBySafetyGuard = true,
+                            SizeBeforeBytes = item.SizeBytes,
+                            SizeAfterBytes = item.SizeBytes,
+                            Message = "系统存在待重启更新，已拦截 DISM 清理，请先重启电脑。"
+                        });
                         continue;
                     }
 
-                    var info = new FileInfo(file);
-                    var size = info.Length;
-                    SendFileToRecycleBin(file);
-                    deletedBytes += size;
-                    deletedFiles++;
-                }
-                catch (OperationCanceledException)
-                {
-                    failedFiles++;
-                }
-                catch
-                {
-                    failedFiles++;
-                }
-            }
-        }
-
-        return BuildDeleteSummary("临时文件清理", deletedFiles, deletedBytes, skippedFiles: 0, failedFiles, scannedFiles);
-    }
-
-    public string ArchiveOldFiles(string folderLabel, string folderPath, string archiveRoot)
-    {
-        if (!Directory.Exists(folderPath))
-        {
-            return $"没有找到{folderLabel}。";
-        }
-
-        if (!TryPrepareArchiveRoot(archiveRoot, out var preparedArchiveRoot, out var archiveError))
-        {
-            return archiveError;
-        }
-
-        var cutoff = DateTime.UtcNow.Subtract(OldFileThreshold);
-        var oldFiles = SafeEnumerateFiles(folderPath, MaxScanFilesPerRoot)
-            .Select(ToFileInfoOrNull)
-            .Where(info => info is not null && info.LastWriteTimeUtc < cutoff)
-            .OrderByDescending(info => info!.Length)
-            .Take(MaxArchiveCandidates)
-            .ToList();
-
-        if (oldFiles.Count == 0)
-        {
-            return $"{folderLabel}中未发现超过 3 个月未修改的文件。";
-        }
-
-        var result = MoveFilesToArchive(folderLabel, oldFiles!, preparedArchiveRoot);
-        return BuildArchiveSummary(folderLabel, result);
-    }
-
-    public string ArchiveDesktopLargeFiles()
-    {
-        var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-        if (!Directory.Exists(desktop))
-        {
-            return "没有找到桌面目录。";
-        }
-
-        var archiveRoot = @"D:\PanGuardianData\DesktopArchive";
-        if (!TryPrepareArchiveRoot(archiveRoot, out var preparedArchiveRoot, out var archiveError))
-        {
-            return archiveError;
-        }
-
-        var cutoff = DateTime.UtcNow.Subtract(OldFileThreshold);
-        var candidates = SafeEnumerateFiles(desktop, MaxScanFilesPerRoot)
-            .Select(ToFileInfoOrNull)
-            .Where(info => info is not null && info.Length >= DesktopLargeFileThresholdBytes && info.LastWriteTimeUtc < cutoff)
-            .OrderByDescending(info => info!.Length)
-            .Take(20)
-            .ToList();
-
-        if (candidates.Count == 0)
-        {
-            return "桌面暂未发现超过 3 个月未修改且大于 200 MB 的文件。";
-        }
-
-        var result = MoveFilesToArchive("桌面", candidates!, preparedArchiveRoot);
-        return BuildArchiveSummary("桌面大文件", result);
-    }
-
-    private static void AddCandidates(List<CleanupCandidateDto> results, string category, string folderPath, DateTime cutoff)
-    {
-        if (!Directory.Exists(folderPath))
-        {
-            return;
-        }
-
-        foreach (var path in SafeEnumerateFiles(folderPath, MaxScanFilesPerRoot))
-        {
-            try
-            {
-                var info = new FileInfo(path);
-                if (info.LastWriteTimeUtc < cutoff)
-                {
-                    results.Add(new CleanupCandidateDto
+                    var dismBefore = DirectoryMeasureHelper.Measure(item.FullPath, cancellationToken, maxFiles: 120_000).TotalBytes;
+                    var (ok, msg) = _platformService.RunElevatedDismComponentCleanup();
+                    var dismAfter = DirectoryMeasureHelper.Measure(item.FullPath, cancellationToken, maxFiles: 120_000).TotalBytes;
+                    if (ok) succeeded++; else failed++;
+                    outcomes.Add(new CleanupItemOutcomeDto
                     {
-                        Category = category,
-                        FileName = info.Name,
-                        FullPath = info.FullName,
-                        SizeBytes = info.Length,
-                        LastModifiedAtUtc = info.LastWriteTimeUtc
+                        Name = item.Name,
+                        Path = item.FullPath,
+                        Success = ok,
+                        SizeBeforeBytes = dismBefore,
+                        SizeAfterBytes = dismAfter,
+                        Message = msg
                     });
-                }
-            }
-            catch
-            {
-            }
-        }
-    }
-
-    private static FileInfo? ToFileInfoOrNull(string path)
-    {
-        try
-        {
-            return new FileInfo(path);
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private static bool TryPrepareArchiveRoot(string archiveRoot, out string preparedArchiveRoot, out string errorMessage)
-    {
-        preparedArchiveRoot = string.Empty;
-        errorMessage = string.Empty;
-
-        if (string.IsNullOrWhiteSpace(archiveRoot))
-        {
-            errorMessage = "归档目录为空，已取消操作。";
-            return false;
-        }
-
-        try
-        {
-            var fullPath = Path.GetFullPath(archiveRoot);
-            var root = Path.GetPathRoot(fullPath);
-            if (string.IsNullOrWhiteSpace(root))
-            {
-                errorMessage = "归档目录盘符无效，已取消操作。";
-                return false;
-            }
-
-            var drive = new DriveInfo(root);
-            if (!drive.IsReady)
-            {
-                errorMessage = $"归档目标盘 {root} 不可用，已取消操作。";
-                return false;
-            }
-
-            Directory.CreateDirectory(fullPath);
-            preparedArchiveRoot = fullPath;
-            return true;
-        }
-        catch (Exception ex)
-        {
-            errorMessage = $"无法准备归档目录：{ex.Message}";
-            return false;
-        }
-    }
-
-    private static ArchiveMoveResult MoveFilesToArchive(string folderLabel, IEnumerable<FileInfo?> files, string archiveRoot)
-    {
-        long movedBytes = 0;
-        var movedFiles = new List<string>();
-        var failedFiles = 0;
-        var skippedFiles = 0;
-        var datedFolder = Path.Combine(archiveRoot, DateTime.Now.ToString("yyyy-MM"));
-
-        foreach (var info in files)
-        {
-            if (info is null)
-            {
-                skippedFiles++;
-                continue;
-            }
-
-            try
-            {
-                if (!File.Exists(info.FullName))
-                {
-                    skippedFiles++;
+                    _snapshotRepo.RecordCleanupAudit(item.Name, item.FullPath, dismBefore, dismAfter, ok, msg);
                     continue;
                 }
 
-                Directory.CreateDirectory(datedFolder);
-                var destination = EnsureUniquePath(Path.Combine(datedFolder, info.Name));
-                var size = info.Length;
-                File.Move(info.FullName, destination);
-                movedBytes += size;
-                movedFiles.Add($"{info.Name} -> {destination}");
+                var safety = _safetyGuard.EvaluateDeleteTarget(item.FullPath, item.IsDirectory, item.ClearContentsOnly, health);
+                if (!safety.IsAllowed)
+                {
+                    blocked++;
+                    outcomes.Add(new CleanupItemOutcomeDto
+                    {
+                        Name = item.Name,
+                        Path = item.FullPath,
+                        Success = false,
+                        BlockedBySafetyGuard = true,
+                        SizeBeforeBytes = item.SizeBytes,
+                        SizeAfterBytes = item.SizeBytes,
+                        Message = safety.Reason
+                    });
+                    _snapshotRepo.RecordCleanupAudit(item.Name, item.FullPath, item.SizeBytes, item.SizeBytes, false, safety.Reason);
+                    continue;
+                }
+
+                var beforeBytes = DirectoryMeasureHelper.Measure(item.FullPath, cancellationToken).TotalBytes;
+                var itemMessage = string.Empty;
+                var itemSuccess = false;
+
+                try
+                {
+                    if (item.IsDirectory && Directory.Exists(item.FullPath))
+                    {
+                        if (item.ClearContentsOnly)
+                        {
+                            ClearDirectoryContentsSafely(item.FullPath, cancellationToken);
+                        }
+                        else
+                        {
+                            _platformService.MoveToRecycleBin(item.FullPath, isDirectory: true);
+                        }
+                    }
+                    else if (File.Exists(item.FullPath))
+                    {
+                        _platformService.MoveToRecycleBin(item.FullPath, isDirectory: false);
+                    }
+
+                    itemSuccess = true;
+                }
+                catch (Exception ex)
+                {
+                    itemMessage = $"部分或全部清理失败：{ex.Message}";
+                }
+
+                var afterBytes = DirectoryMeasureHelper.Measure(item.FullPath, cancellationToken).TotalBytes;
+                var verifiedReleased = Math.Max(0, beforeBytes - afterBytes);
+
+                if (beforeBytes > 0 && verifiedReleased == 0 && itemSuccess)
+                {
+                    itemSuccess = false;
+                    itemMessage = "实测目录占用未下降（可能因权限不足或文件正被占用）。";
+                }
+                else if (itemSuccess)
+                {
+                    itemMessage = $"实测释放 {_formatter.FormatBytes(verifiedReleased)}（清理前 {_formatter.FormatBytes(beforeBytes)} → 清理后 {_formatter.FormatBytes(afterBytes)}）。";
+                }
+
+                if (itemSuccess) succeeded++; else failed++;
+
+                outcomes.Add(new CleanupItemOutcomeDto
+                {
+                    Name = item.Name,
+                    Path = item.FullPath,
+                    Success = itemSuccess,
+                    SizeBeforeBytes = beforeBytes,
+                    SizeAfterBytes = afterBytes,
+                    Message = itemMessage
+                });
+
+                _snapshotRepo.RecordCleanupAudit(item.Name, item.FullPath, beforeBytes, afterBytes, itemSuccess, itemMessage);
+            }
+
+            if (emptyRecycleBinAfter && succeeded > 0)
+            {
+                _platformService.EmptyRecycleBin();
+            }
+
+            var driveFreeAfter = _platformService.GetDriveAvailableFreeBytes(driveAnchor);
+            var targetVerifiedTotal = outcomes.Sum(o => o.VerifiedReleasedBytes);
+            var driveNetDelta = driveFreeAfter - driveFreeBefore;
+
+            var summary = emptyRecycleBinAfter
+                ? $"处理完成：成功 {succeeded} 项，失败 {failed} 项，红线拦截 {blocked} 项。目标目录实测减少 {_formatter.FormatBytes(targetVerifiedTotal)}，已清空回收站，磁盘可用空间净变化 {_formatter.FormatSignedBytes(driveNetDelta)}。"
+                : $"处理完成：成功 {succeeded} 项，失败 {failed} 项，红线拦截 {blocked} 项。目标目录实测移出 {_formatter.FormatBytes(targetVerifiedTotal)}（已移入回收站，清空回收站后正式释放磁盘空间）。";
+
+            return new CleanupExecutionResultDto
+            {
+                Success = succeeded > 0 && failed == 0,
+                EmptiedRecycleBin = emptyRecycleBinAfter,
+                DriveFreeBeforeBytes = driveFreeBefore,
+                DriveFreeAfterBytes = driveFreeAfter,
+                TargetVerifiedReleasedBytes = targetVerifiedTotal,
+                SucceededCount = succeeded,
+                FailedCount = failed,
+                BlockedCount = blocked,
+                Summary = summary,
+                Outcomes = outcomes
+            };
+        }, cancellationToken);
+    }
+
+    public Task<CleanupExecutionResultDto> ArchiveFolderOldFilesAsync(
+        string folderLabel,
+        string sourceFolder,
+        string targetDriveRoot,
+        int minAgeDays,
+        long minSizeBytes,
+        CancellationToken cancellationToken = default)
+    {
+        return Task.Run(() =>
+        {
+            if (!Directory.Exists(sourceFolder))
+            {
+                return new CleanupExecutionResultDto { Success = false, Summary = $"源目录不存在：{sourceFolder}" };
+            }
+
+            if (string.IsNullOrWhiteSpace(targetDriveRoot) || !Directory.Exists(targetDriveRoot))
+            {
+                return new CleanupExecutionResultDto { Success = false, Summary = "未选择有效的非系统盘归档目标。" };
+            }
+
+            var archiveRoot = Path.Combine(targetDriveRoot, "PanGuardianArchive", folderLabel, DateTime.Now.ToString("yyyy-MM"));
+            var safety = _safetyGuard.EvaluateArchiveTarget(sourceFolder, archiveRoot);
+            if (!safety.IsAllowed)
+            {
+                return new CleanupExecutionResultDto { Success = false, BlockedCount = 1, Summary = safety.Reason };
+            }
+
+            var cutoff = DateTime.UtcNow.AddDays(-Math.Max(1, minAgeDays));
+            var candidates = new List<FileInfo>();
+
+            foreach (var file in Directory.EnumerateFiles(sourceFolder, "*", SearchOption.TopDirectoryOnly))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    if (DirectoryMeasureHelper.IsReparsePoint(file)) continue;
+                    var fi = new FileInfo(file);
+                    if (fi.LastWriteTimeUtc <= cutoff && fi.Length >= minSizeBytes)
+                    {
+                        candidates.Add(fi);
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            if (candidates.Count == 0)
+            {
+                return new CleanupExecutionResultDto
+                {
+                    Success = true,
+                    Summary = $"{folderLabel}中没有满足条件（超过 {minAgeDays} 天且 ≥ {_formatter.FormatBytes(minSizeBytes)}）的文件。"
+                };
+            }
+
+            var totalNeeded = candidates.Sum(f => f.Length);
+            var targetFree = _platformService.GetDriveAvailableFreeBytes(targetDriveRoot);
+            const long safetyBuffer = 1024L * 1024 * 1024;
+            if (targetFree < totalNeeded + safetyBuffer)
+            {
+                return new CleanupExecutionResultDto
+                {
+                    Success = false,
+                    Summary = $"目标盘剩余空间不足（需要 {_formatter.FormatBytes(totalNeeded)} + 1 GB 余量，当前可用 {_formatter.FormatBytes(targetFree)}）。"
+                };
+            }
+
+            Directory.CreateDirectory(archiveRoot);
+            var driveFreeBefore = _platformService.GetDriveAvailableFreeBytes(sourceFolder);
+            var outcomes = new List<CleanupItemOutcomeDto>();
+            var okCount = 0;
+            var failCount = 0;
+
+            foreach (var fi in candidates)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var beforeSize = fi.Length;
+                var dest = EnsureUniquePath(Path.Combine(archiveRoot, fi.Name));
+                try
+                {
+                    File.Copy(fi.FullName, dest, overwrite: false);
+                    var destInfo = new FileInfo(dest);
+                    if (!destInfo.Exists || destInfo.Length != beforeSize)
+                    {
+                        try { File.Delete(dest); } catch { }
+                        throw new IOException("归档目标文件大小校验不一致，已取消删除源文件。");
+                    }
+
+                    File.Delete(fi.FullName);
+                    okCount++;
+                    outcomes.Add(new CleanupItemOutcomeDto
+                    {
+                        Name = fi.Name,
+                        Path = fi.FullName,
+                        Success = true,
+                        SizeBeforeBytes = beforeSize,
+                        SizeAfterBytes = 0,
+                        Message = $"已校验归档至 {dest}"
+                    });
+                }
+                catch (Exception ex)
+                {
+                    failCount++;
+                    outcomes.Add(new CleanupItemOutcomeDto
+                    {
+                        Name = fi.Name,
+                        Path = fi.FullName,
+                        Success = false,
+                        SizeBeforeBytes = beforeSize,
+                        SizeAfterBytes = beforeSize,
+                        Message = $"归档失败：{ex.Message}"
+                    });
+                }
+            }
+
+            var driveFreeAfter = _platformService.GetDriveAvailableFreeBytes(sourceFolder);
+            var released = outcomes.Sum(o => o.VerifiedReleasedBytes);
+            return new CleanupExecutionResultDto
+            {
+                Success = okCount > 0 && failCount == 0,
+                DriveFreeBeforeBytes = driveFreeBefore,
+                DriveFreeAfterBytes = driveFreeAfter,
+                TargetVerifiedReleasedBytes = released,
+                SucceededCount = okCount,
+                FailedCount = failCount,
+                Summary = $"已完成{folderLabel}归档：成功 {okCount} 个，失败 {failCount} 个，共迁出 {_formatter.FormatBytes(released)} 至 {archiveRoot}。",
+                Outcomes = outcomes
+            };
+        }, cancellationToken);
+    }
+
+    private void ClearDirectoryContentsSafely(string directoryPath, CancellationToken cancellationToken)
+    {
+        foreach (var dir in Directory.EnumerateDirectories(directoryPath))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (DirectoryMeasureHelper.IsReparsePoint(dir)) continue;
+            try
+            {
+                _platformService.MoveToRecycleBin(dir, isDirectory: true);
             }
             catch
             {
-                failedFiles++;
             }
         }
 
-        return new ArchiveMoveResult(folderLabel, movedFiles, movedBytes, skippedFiles, failedFiles);
+        foreach (var file in Directory.EnumerateFiles(directoryPath))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (DirectoryMeasureHelper.IsReparsePoint(file)) continue;
+            try
+            {
+                _platformService.MoveToRecycleBin(file, isDirectory: false);
+            }
+            catch
+            {
+            }
+        }
     }
 
     private static string EnsureUniquePath(string path)
     {
-        if (!File.Exists(path) && !Directory.Exists(path))
-        {
-            return path;
-        }
-
-        var directory = Path.GetDirectoryName(path)!;
-        var fileName = Path.GetFileNameWithoutExtension(path);
-        var extension = Path.GetExtension(path);
-        var index = 1;
-
+        if (!File.Exists(path) && !Directory.Exists(path)) return path;
+        var dir = Path.GetDirectoryName(path)!;
+        var name = Path.GetFileNameWithoutExtension(path);
+        var ext = Path.GetExtension(path);
+        var i = 1;
         while (true)
         {
-            var candidate = Path.Combine(directory, $"{fileName}_{index}{extension}");
-            if (!File.Exists(candidate) && !Directory.Exists(candidate))
-            {
-                return candidate;
-            }
-
-            index++;
+            var candidate = Path.Combine(dir, $"{name}_{i}{ext}");
+            if (!File.Exists(candidate) && !Directory.Exists(candidate)) return candidate;
+            i++;
         }
     }
-
-    private static IEnumerable<string> SafeEnumerateFiles(string rootPath, int maxFiles)
-    {
-        if (string.IsNullOrWhiteSpace(rootPath) || maxFiles <= 0)
-        {
-            yield break;
-        }
-
-        var yielded = 0;
-        var scannedDirectories = 0;
-        var directories = new Stack<string>();
-        directories.Push(rootPath);
-
-        while (directories.Count > 0 && yielded < maxFiles && scannedDirectories < MaxDirectoriesPerRoot)
-        {
-            var current = directories.Pop();
-            scannedDirectories++;
-
-            if (IsReparsePoint(current))
-            {
-                continue;
-            }
-
-            string[] files = [];
-            string[] dirs = [];
-
-            try
-            {
-                files = Directory.EnumerateFiles(current).ToArray();
-            }
-            catch
-            {
-            }
-
-            foreach (var file in files)
-            {
-                yield return file;
-                yielded++;
-                if (yielded >= maxFiles)
-                {
-                    yield break;
-                }
-            }
-
-            try
-            {
-                dirs = Directory.EnumerateDirectories(current).ToArray();
-            }
-            catch
-            {
-            }
-
-            foreach (var dir in dirs)
-            {
-                if (!IsReparsePoint(dir))
-                {
-                    directories.Push(dir);
-                }
-            }
-        }
-    }
-
-    private static bool IsReparsePoint(string path)
-    {
-        try
-        {
-            return File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint);
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static void SendFileToRecycleBin(string path)
-    {
-        var operation = new ShFileOperation
-        {
-            wFunc = FileOperationType.Delete,
-            pFrom = path + "\0\0",
-            fFlags = FileOperationFlags.AllowUndo
-                | FileOperationFlags.NoConfirmation
-                | FileOperationFlags.NoErrorUi
-                | FileOperationFlags.Silent
-        };
-
-        var result = SHFileOperation(ref operation);
-        if (operation.fAnyOperationsAborted)
-        {
-            throw new OperationCanceledException("用户取消了文件清理操作。");
-        }
-
-        if (result != 0)
-        {
-            throw new IOException($"移动到回收站失败，系统返回码：{result}。");
-        }
-    }
-    private static string BuildDeleteSummary(string actionName, int deletedFiles, long deletedBytes, int skippedFiles, int failedFiles, int? scannedFiles = null)
-    {
-        var prefix = scannedFiles is null
-            ? $"已完成{actionName}，共处理 {deletedFiles} 个文件，释放约 {FormatBytes(deletedBytes)}。"
-            : $"已完成{actionName}，扫描 {scannedFiles.Value} 个文件，成功处理 {deletedFiles} 个，释放约 {FormatBytes(deletedBytes)}。";
-
-        var suffix = "文件已优先移动到回收站。";
-        if (skippedFiles > 0 || failedFiles > 0)
-        {
-            suffix += $" 另有 {skippedFiles} 个文件已不存在，{failedFiles} 个文件因占用、权限或用户取消未处理。";
-        }
-
-        return prefix + suffix;
-    }
-
-    private static string BuildArchiveSummary(string folderLabel, ArchiveMoveResult result)
-    {
-        if (result.MovedFiles.Count == 0)
-        {
-            return $"没有成功归档{folderLabel}。{BuildFailureSuffix(result.SkippedFiles, result.FailedFiles)}";
-        }
-
-        var summary = $"已归档 {folderLabel} 中 {result.MovedFiles.Count} 个文件，合计约 {FormatBytes(result.MovedBytes)}。";
-        var details = string.Join("\n", result.MovedFiles.Take(5));
-        var suffix = BuildFailureSuffix(result.SkippedFiles, result.FailedFiles);
-        return string.IsNullOrWhiteSpace(details)
-            ? summary + suffix
-            : summary + suffix + "\n" + details;
-    }
-
-    private static string BuildFailureSuffix(int skippedFiles, int failedFiles)
-    {
-        if (skippedFiles == 0 && failedFiles == 0)
-        {
-            return string.Empty;
-        }
-
-        return $" 另有 {skippedFiles} 个文件已不存在，{failedFiles} 个文件因占用或权限未处理。";
-    }
-
-    private static string FormatBytes(long bytes)
-    {
-        string[] units = ["B", "KB", "MB", "GB", "TB"];
-        double value = bytes;
-        var unitIndex = 0;
-        while (value >= 1024 && unitIndex < units.Length - 1)
-        {
-            value /= 1024;
-            unitIndex++;
-        }
-
-        return $"{value:0.#} {units[unitIndex]}";
-    }
-
-
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern int SHFileOperation(ref ShFileOperation fileOperation);
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct ShFileOperation
-    {
-        public IntPtr hwnd;
-        public FileOperationType wFunc;
-        [MarshalAs(UnmanagedType.LPWStr)]
-        public string pFrom;
-        [MarshalAs(UnmanagedType.LPWStr)]
-        public string? pTo;
-        public FileOperationFlags fFlags;
-        [MarshalAs(UnmanagedType.Bool)]
-        public bool fAnyOperationsAborted;
-        public IntPtr hNameMappings;
-        [MarshalAs(UnmanagedType.LPWStr)]
-        public string? lpszProgressTitle;
-    }
-
-    private enum FileOperationType : uint
-    {
-        Delete = 0x0003
-    }
-
-    [Flags]
-    private enum FileOperationFlags : ushort
-    {
-        Silent = 0x0004,
-        NoConfirmation = 0x0010,
-        AllowUndo = 0x0040,
-        NoErrorUi = 0x0400
-    }
-    private sealed record ArchiveMoveResult(
-        string FolderLabel,
-        IReadOnlyList<string> MovedFiles,
-        long MovedBytes,
-        int SkippedFiles,
-        int FailedFiles);
 }

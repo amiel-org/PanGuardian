@@ -1,4 +1,4 @@
-using System.IO;
+using PanGuardian.Adapters.Helpers;
 using PanGuardian.Contracts.Dtos;
 using PanGuardian.Domain.Interfaces;
 
@@ -6,43 +6,22 @@ namespace PanGuardian.Application.Services;
 
 public sealed class MigrationExecutorService : IMigrationExecutor
 {
-    private readonly IMigrationRecordStore _recordStore;
-    private readonly IMigrationRollbackStore _rollbackStore;
     private readonly IMigrationPrechecker _prechecker;
+    private readonly IMigrationStateRepository _stateRepo;
 
-    public MigrationExecutorService(
-        IMigrationRecordStore recordStore,
-        IMigrationRollbackStore rollbackStore,
-        IMigrationPrechecker prechecker)
+    public MigrationExecutorService(IMigrationPrechecker prechecker, IMigrationStateRepository stateRepo)
     {
-        _recordStore = recordStore;
-        _rollbackStore = rollbackStore;
         _prechecker = prechecker;
+        _stateRepo = stateRepo;
     }
 
-    public MigrationExecutionResultDto ExecuteCopy(MigrationCandidateDto candidate)
+    public MigrationExecutionResultDto ExecuteCopy(MigrationCandidateDto candidate, CancellationToken cancellationToken = default)
     {
         MigrationExecutionResultDto result;
+        var backupPath = candidate.SourcePath + ".pangd.backup";
 
         try
         {
-            if (candidate.IsProtected)
-            {
-                result = new MigrationExecutionResultDto
-                {
-                    SourcePath = candidate.SourcePath,
-                    TargetPath = candidate.SuggestedTargetPath,
-                    Success = false,
-                    Message = "该目录被标记为受保护，当前版本不会直接迁移。",
-                    SourceFileCount = 0,
-                    TargetFileCount = 0,
-                    SourceBytes = 0,
-                    TargetBytes = 0
-                };
-                SaveRecord(candidate, result);
-                return result;
-            }
-
             var precheck = _prechecker.Check(candidate);
             if (!precheck.CanProceed)
             {
@@ -51,49 +30,37 @@ public sealed class MigrationExecutorService : IMigrationExecutor
                     SourcePath = precheck.SourcePath,
                     TargetPath = precheck.TargetPath,
                     Success = false,
-                    Message = precheck.Message,
-                    SourceFileCount = 0,
-                    TargetFileCount = 0,
                     SourceBytes = precheck.RequiredBytes,
-                    TargetBytes = precheck.AvailableBytes
+                    TargetBytes = 0,
+                    Message = precheck.Message
                 };
-                SaveRecord(candidate, result);
+                SaveState(candidate, result, backupPath, "Failed");
                 return result;
             }
 
             Directory.CreateDirectory(precheck.TargetPath);
-            CopyDirectory(precheck.SourcePath, precheck.TargetPath);
+            CopyDirectory(precheck.SourcePath, precheck.TargetPath, cancellationToken);
 
-            var sourceSnapshot = MeasureDirectory(precheck.SourcePath);
-            var targetSnapshot = MeasureDirectory(precheck.TargetPath);
-            var verified = sourceSnapshot.FileCount == targetSnapshot.FileCount
-                && sourceSnapshot.TotalBytes == targetSnapshot.TotalBytes;
-
-            if (verified)
-            {
-                _rollbackStore.Append(new MigrationRollbackPointDto
-                {
-                    AppName = candidate.AppName,
-                    SourcePath = precheck.SourcePath,
-                    TargetPath = precheck.TargetPath,
-                    BackupHintPath = precheck.SourcePath + ".pangd.backup",
-                    CreatedAtUtc = DateTime.UtcNow
-                });
-            }
+            var srcMeasure = DirectoryMeasureHelper.Measure(precheck.SourcePath, cancellationToken);
+            var dstMeasure = DirectoryMeasureHelper.Measure(precheck.TargetPath, cancellationToken);
+            var verified = srcMeasure.FileCount == dstMeasure.FileCount && srcMeasure.TotalBytes == dstMeasure.TotalBytes;
 
             result = new MigrationExecutionResultDto
             {
                 SourcePath = precheck.SourcePath,
                 TargetPath = precheck.TargetPath,
                 Success = verified,
+                SourceFileCount = srcMeasure.FileCount,
+                TargetFileCount = dstMeasure.FileCount,
+                SourceBytes = srcMeasure.TotalBytes,
+                TargetBytes = dstMeasure.TotalBytes,
                 Message = verified
-                    ? "已完成安全复制并通过基础校验，同时已记录回滚点信息。"
-                    : "复制已完成，但源目录与目标目录的文件数或大小不一致，需要人工复核。",
-                SourceFileCount = sourceSnapshot.FileCount,
-                TargetFileCount = targetSnapshot.FileCount,
-                SourceBytes = sourceSnapshot.TotalBytes,
-                TargetBytes = targetSnapshot.TotalBytes
+                    ? "安全复制与完整性校验（文件数 + 字节数）通过，可执行第二步“切换联接”。"
+                    : $"校验不一致：源 {srcMeasure.FileCount} 文件 / {srcMeasure.TotalBytes} B，目标 {dstMeasure.FileCount} 文件 / {dstMeasure.TotalBytes} B，请人工核查。"
             };
+
+            SaveState(candidate, result, backupPath, verified ? "Copied" : "Failed");
+            return result;
         }
         catch (Exception ex)
         {
@@ -102,161 +69,62 @@ public sealed class MigrationExecutorService : IMigrationExecutor
                 SourcePath = candidate.SourcePath,
                 TargetPath = candidate.SuggestedTargetPath,
                 Success = false,
-                Message = $"复制失败：{ex.Message}",
-                SourceFileCount = 0,
-                TargetFileCount = 0,
-                SourceBytes = 0,
-                TargetBytes = 0
+                Message = $"复制失败：{ex.Message}"
             };
+            SaveState(candidate, result, backupPath, "Failed");
+            return result;
         }
-
-        SaveRecord(candidate, result);
-        return result;
     }
 
-    private void SaveRecord(MigrationCandidateDto candidate, MigrationExecutionResultDto result)
+    private void SaveState(MigrationCandidateDto candidate, MigrationExecutionResultDto result, string backupPath, string state)
     {
-        _recordStore.Append(new MigrationRecordEntry
+        _stateRepo.UpsertState(new MigrationStateRecordDto
         {
             AppName = candidate.AppName,
             DisplayName = candidate.DisplayName,
             SourcePath = result.SourcePath,
             TargetPath = result.TargetPath,
-            Message = result.Message,
+            BackupPath = backupPath,
+            State = state,
             Success = result.Success,
             SourceFileCount = result.SourceFileCount,
             TargetFileCount = result.TargetFileCount,
             SourceBytes = result.SourceBytes,
             TargetBytes = result.TargetBytes,
-            CreatedAtUtc = DateTime.UtcNow
+            Message = result.Message,
+            UpdatedAtUtc = DateTime.UtcNow
         });
     }
 
-    private static void CopyDirectory(string sourcePath, string targetPath)
+    private static void CopyDirectory(string sourcePath, string targetPath, CancellationToken cancellationToken)
     {
-        var directories = new Stack<string>();
-        directories.Push(sourcePath);
+        var stack = new Stack<string>();
+        stack.Push(sourcePath);
 
-        while (directories.Count > 0)
+        while (stack.Count > 0)
         {
-            var current = directories.Pop();
-            if (IsReparsePoint(current))
+            cancellationToken.ThrowIfCancellationRequested();
+            var current = stack.Pop();
+            if (DirectoryMeasureHelper.IsReparsePoint(current)) continue;
+
+            var relDir = Path.GetRelativePath(sourcePath, current);
+            var dstDir = relDir == "." ? targetPath : Path.Combine(targetPath, relDir);
+            Directory.CreateDirectory(dstDir);
+
+            foreach (var file in Directory.EnumerateFiles(current))
             {
-                continue;
+                cancellationToken.ThrowIfCancellationRequested();
+                if (DirectoryMeasureHelper.IsReparsePoint(file)) continue;
+                var relFile = Path.GetRelativePath(sourcePath, file);
+                var dstFile = Path.Combine(targetPath, relFile);
+                Directory.CreateDirectory(Path.GetDirectoryName(dstFile)!);
+                File.Copy(file, dstFile, overwrite: true);
             }
 
-            var relativeDirectory = Path.GetRelativePath(sourcePath, current);
-            var targetDirectory = relativeDirectory == "."
-                ? targetPath
-                : Path.Combine(targetPath, relativeDirectory);
-            Directory.CreateDirectory(targetDirectory);
-
-            string[] files;
-            string[] childDirectories;
-            try
+            foreach (var sub in Directory.EnumerateDirectories(current))
             {
-                files = Directory.EnumerateFiles(current).ToArray();
-                childDirectories = Directory.EnumerateDirectories(current).ToArray();
-            }
-            catch
-            {
-                throw new IOException($"无法枚举源目录：{current}");
-            }
-
-            foreach (var file in files)
-            {
-                if (IsReparsePoint(file))
-                {
-                    continue;
-                }
-
-                var relativePath = Path.GetRelativePath(sourcePath, file);
-                var destination = Path.Combine(targetPath, relativePath);
-                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                File.Copy(file, destination, overwrite: true);
-            }
-
-            foreach (var directory in childDirectories)
-            {
-                if (!IsReparsePoint(directory))
-                {
-                    directories.Push(directory);
-                }
+                if (!DirectoryMeasureHelper.IsReparsePoint(sub)) stack.Push(sub);
             }
         }
     }
-
-    private static DirectorySnapshot MeasureDirectory(string rootPath)
-    {
-        long fileCount = 0;
-        long totalBytes = 0;
-        var directories = new Stack<string>();
-        directories.Push(rootPath);
-
-        while (directories.Count > 0)
-        {
-            var current = directories.Pop();
-
-            if (IsReparsePoint(current))
-            {
-                continue;
-            }
-
-            try
-            {
-                var files = Directory.EnumerateFiles(current).ToArray();
-                foreach (var file in files)
-                {
-                    try
-                    {
-                        if (IsReparsePoint(file))
-                        {
-                            continue;
-                        }
-
-                        var info = new FileInfo(file);
-                        fileCount++;
-                        totalBytes += info.Length;
-                    }
-                    catch (IOException)
-                    {
-                    }
-                    catch (UnauthorizedAccessException)
-                    {
-                    }
-                }
-
-                var childDirectories = Directory.EnumerateDirectories(current).ToArray();
-                foreach (var directory in childDirectories)
-                {
-                    if (!IsReparsePoint(directory))
-                    {
-                        directories.Push(directory);
-                    }
-                }
-            }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
-            {
-            }
-        }
-
-        return new DirectorySnapshot(fileCount, totalBytes);
-    }
-
-    private static bool IsReparsePoint(string path)
-    {
-        try
-        {
-            return File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint);
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private sealed record DirectorySnapshot(long FileCount, long TotalBytes);
 }
