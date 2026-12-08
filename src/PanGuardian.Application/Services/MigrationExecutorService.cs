@@ -38,8 +38,20 @@ public sealed class MigrationExecutorService : IMigrationExecutor
                 return result;
             }
 
+            var createdNewTarget = !Directory.Exists(precheck.TargetPath);
             Directory.CreateDirectory(precheck.TargetPath);
-            CopyDirectory(precheck.SourcePath, precheck.TargetPath, cancellationToken);
+            try
+            {
+                CopyDirectory(precheck.SourcePath, precheck.TargetPath, cancellationToken);
+            }
+            catch
+            {
+                if (createdNewTarget)
+                {
+                    try { Directory.Delete(precheck.TargetPath, recursive: true); } catch { }
+                }
+                throw;
+            }
 
             var srcMeasure = DirectoryMeasureHelper.Measure(precheck.SourcePath, cancellationToken);
             var dstMeasure = DirectoryMeasureHelper.Measure(precheck.TargetPath, cancellationToken);

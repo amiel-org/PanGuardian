@@ -39,7 +39,7 @@ public interface ICleanupService
     Task<IReadOnlyList<CleanupCandidateDto>> ScanCandidatesAsync(CancellationToken cancellationToken = default);
     Task<CleanupExecutionResultDto> ExecuteCleanupAsync(
         IEnumerable<CleanupCandidateDto> selectedCandidates,
-        bool emptyRecycleBinAfter,
+        bool permanentDeleteDirectly,
         IProgress<ScanProgressDto>? progress = null,
         CancellationToken cancellationToken = default);
     Task<CleanupExecutionResultDto> ArchiveFolderOldFilesAsync(
@@ -60,7 +60,7 @@ public interface ISystemPlatformService
     IReadOnlyList<string> GetRunningProcessNames();
     long GetDriveAvailableFreeBytes(string path);
     void MoveToRecycleBin(string path, bool isDirectory);
-    void EmptyRecycleBin();
+    void DeletePermanently(string path, bool isDirectory);
     void CreateDirectoryJunction(string linkPath, string targetPath);
     (bool Success, string Message) RunElevatedDismComponentCleanup();
 }

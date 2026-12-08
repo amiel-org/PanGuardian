@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.IO;
 using System.Runtime.CompilerServices;
 using PanGuardian.Contracts.Dtos;
 using PanGuardian.Domain.Interfaces;
@@ -64,6 +65,7 @@ public sealed class CleanupRowViewModel : NotifyObject
     public required string SizeText { get; init; }
     public required string Description { get; init; }
     public string WarningNote { get; init; } = string.Empty;
+    public string DisplayNote => string.IsNullOrWhiteSpace(WarningNote) ? Description : $"{Description}  [注意：{WarningNote}]";
     public bool CanSelect => !Raw.BlockedByRebootPending;
 }
 
@@ -106,7 +108,7 @@ public sealed class MainViewModel : NotifyObject
     private string _systemHealthSummary = string.Empty;
     private bool _hasRebootWarning;
     private string _cleanupBannerText = "默认仅勾选 A 类安全缓存；个人文档、图片与聊天数据库已硬拦截保护。";
-    private bool _emptyRecycleBinAfterClean = true;
+    private bool _permanentDeleteDirectly = false;
     private string _selectedTargetDrive = string.Empty;
     private DirectoryRowViewModel? _selectedDirectory;
     private string _aiMetadataPreview = "在左侧选择一个目录后，可点击“预览脱敏元数据”查看将发送给模型的字段（不含任何文件内容）。";
@@ -160,7 +162,7 @@ public sealed class MainViewModel : NotifyObject
     public string SystemHealthSummary { get => _systemHealthSummary; set => SetProperty(ref _systemHealthSummary, value); }
     public bool HasRebootWarning { get => _hasRebootWarning; set => SetProperty(ref _hasRebootWarning, value); }
     public string CleanupBannerText { get => _cleanupBannerText; set => SetProperty(ref _cleanupBannerText, value); }
-    public bool EmptyRecycleBinAfterClean { get => _emptyRecycleBinAfterClean; set => SetProperty(ref _emptyRecycleBinAfterClean, value); }
+    public bool PermanentDeleteDirectly { get => _permanentDeleteDirectly; set => SetProperty(ref _permanentDeleteDirectly, value); }
     public string SelectedTargetDrive { get => _selectedTargetDrive; set => SetProperty(ref _selectedTargetDrive, value); }
 
     public DirectoryRowViewModel? SelectedDirectory
@@ -188,6 +190,23 @@ public sealed class MainViewModel : NotifyObject
     public ObservableCollection<MigrationRowViewModel> MigrationCandidates { get; } = [];
     public ObservableCollection<DriveTargetDto> TargetDrives { get; } = [];
     public ObservableCollection<SnapshotHistoryRowViewModel> SnapshotHistory { get; } = [];
+
+    public void RefreshDriveSpaceQuick(IStorageFormatter fmt)
+    {
+        try
+        {
+            var sysRoot = Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+            var drive = new DriveInfo(sysRoot);
+            if (!drive.IsReady) return;
+            var used = drive.TotalSize - drive.AvailableFreeSpace;
+            FreeSpaceText = fmt.FormatBytes(drive.AvailableFreeSpace);
+            UsedSummaryText = $"已用 {fmt.FormatBytes(used)} / 共 {fmt.FormatBytes(drive.TotalSize)}";
+            UsedPercent = drive.TotalSize <= 0 ? 0 : Math.Clamp((double)used / drive.TotalSize * 100.0, 0, 100);
+        }
+        catch
+        {
+        }
+    }
 
     public void ApplySnapshot(DashboardSnapshotDto snap, IStorageFormatter fmt)
     {

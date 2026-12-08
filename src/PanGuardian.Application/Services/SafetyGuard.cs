@@ -71,10 +71,20 @@ public sealed class SafetyGuard : ISafetyGuard
             || lower.Contains(@"\windows\syswow64")
             || lower.Contains(@"\windows\winsxs")
             || lower.Contains(@"\windows\installer")
+            || lower.Contains(@"\windows\systemapps")
+            || lower.Contains(@"\program files\windowsapps")
+            || lower.Contains(@"\system volume information")
+            || lower.Contains(@"\$recycle.bin")
+            || lower.EndsWith(@":\boot")
+            || lower.EndsWith(@":\recovery")
             || lower.EndsWith(@":\program files")
             || lower.EndsWith(@":\program files (x86)")
             || lower.EndsWith(@":\programdata")
-            || lower.EndsWith(@":\users"))
+            || lower.EndsWith(@":\users")
+            || lower.Contains(@"\.ssh")
+            || lower.Contains(@"\.gnupg")
+            || lower.Contains(@"\.aws")
+            || lower.Contains(@"\.kube"))
         {
             return true;
         }
@@ -110,7 +120,7 @@ public sealed class SafetyGuard : ISafetyGuard
             {
                 IsAllowed = false,
                 EffectiveRiskLevel = "Protected",
-                Reason = "命中本地红线保护区（系统核心目录、个人文档/图片、聊天数据库或登录态目录），已强制拦截删除。"
+                Reason = "命中本地红线保护区（系统核心目录、个人文档/图片、凭据目录、聊天数据库或登录态目录），已强制拦截删除。"
             };
         }
 
@@ -125,7 +135,7 @@ public sealed class SafetyGuard : ISafetyGuard
             };
         }
 
-        if (isDirectory && Directory.Exists(fullPath) && !IsExplicitSafeCacheName(Path.GetFileName(fullPath)))
+        if (isDirectory && Directory.Exists(fullPath) && !IsExplicitSafeCacheTarget(fullPath))
         {
             if (ContainsBinaryKernelAtTopLevel(fullPath))
             {
@@ -184,7 +194,7 @@ public sealed class SafetyGuard : ISafetyGuard
         }
 
         if (metadata.ContainsExecutableOrDll &&
-            !IsExplicitSafeCacheName(Path.GetFileName(metadata.OriginalPath)) &&
+            !IsExplicitSafeCacheTarget(metadata.OriginalPath) &&
             string.Equals(finalRisk, "Safe", StringComparison.OrdinalIgnoreCase))
         {
             finalRisk = rawDiagnosis.SafeToCleanSubpaths.Count > 0 ? "Review" : "Dangerous";
@@ -225,11 +235,19 @@ public sealed class SafetyGuard : ISafetyGuard
         };
     }
 
+    private static bool IsExplicitSafeCacheTarget(string fullPath)
+    {
+        var lower = fullPath.Replace('/', '\\').ToLowerInvariant();
+        var name = lower.Split('\\', StringSplitOptions.RemoveEmptyEntries).LastOrDefault();
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        if (name.EndsWith("-updater", StringComparison.OrdinalIgnoreCase) && lower.Contains(@"\appdata\local\")) return true;
+        if (name.StartsWith(".previous-", StringComparison.OrdinalIgnoreCase)) return true;
+        return SafeCacheFolderNames.Any(c => c.Equals(name, StringComparison.OrdinalIgnoreCase));
+    }
+
     private static bool IsExplicitSafeCacheName(string? name)
     {
         if (string.IsNullOrWhiteSpace(name)) return false;
-        if (name.EndsWith("-updater", StringComparison.OrdinalIgnoreCase)) return true;
-        if (name.StartsWith(".previous-", StringComparison.OrdinalIgnoreCase)) return true;
         return SafeCacheFolderNames.Any(c => c.Equals(name, StringComparison.OrdinalIgnoreCase));
     }
 

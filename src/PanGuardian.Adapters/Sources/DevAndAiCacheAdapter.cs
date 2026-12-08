@@ -29,7 +29,7 @@ public sealed class DevAndAiCacheAdapter : ISourceAdapter
             RiskLevel = "Safe",
             SizeBytes = candidates.Sum(c => c.SizeBytes),
             PrimaryPath = candidates.OrderByDescending(c => c.SizeBytes).FirstOrDefault()?.FullPath,
-            Description = "覆盖 uv、npm、pip、WinGet、Electron 更新包残留、旧运行时备份与历史日志。"
+            Description = "覆盖 uv、npm、pip、Electron 更新包残留、旧运行时备份与历史日志。"
         };
     }
 
@@ -48,10 +48,6 @@ public sealed class DevAndAiCacheAdapter : ISourceAdapter
         TryAdd(list, "dev-pip-cache", "A", "Safe", "包管理器缓存", "pip 缓存",
             Path.Combine(_localAppData, "pip", "Cache"), defaultSelected: true, clearContentsOnly: true,
             "Python pip 下载缓存，清理安全。", "", cancellationToken);
-
-        TryAdd(list, "dev-winget-cache", "A", "Safe", "安装包残留", "WinGet 安装包缓存",
-            Path.Combine(_localAppData, "Microsoft", "WinGet", "Packages"), defaultSelected: false, clearContentsOnly: false,
-            "WinGet 历史下载缓存（部分便携软件可能在此目录，请核对后清理）。", "若使用 WinGet 便携工具请谨慎勾选。", cancellationToken);
 
         var codexRuntimes = Path.Combine(_userProfile, ".cache", "codex-runtimes");
         if (Directory.Exists(codexRuntimes))

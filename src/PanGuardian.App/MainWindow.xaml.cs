@@ -61,6 +61,7 @@ public partial class MainWindow : Window
         LoadAiConfigIntoUi();
 
         Loaded += OnWindowLoaded;
+        Closed += (_, _) => _activeCts?.Dispose();
     }
 
     private void LoadAiConfigIntoUi()
@@ -189,9 +190,9 @@ public partial class MainWindow : Window
         }
 
         var estSize = _orchestrator.Formatter.FormatBytes(selected.Sum(x => x.SizeBytes));
-        var modeDesc = _vm.EmptyRecycleBinAfterClean
-            ? "移入回收站后自动清空回收站（立即释放磁盘空间）"
-            : "仅移入回收站（清空回收站前不释放 C 盘可用空间）";
+        var modeDesc = _vm.PermanentDeleteDirectly
+            ? "直接彻底删除选中缓存（不可从回收站还原，立即释放磁盘空间，绝不触碰你回收站中的原有文件）"
+            : "默认安全模式：仅移入回收站（可随时还原；清空回收站后正式释放空间）";
 
         var confirm = MessageBox.Show(
             this,
@@ -212,7 +213,7 @@ public partial class MainWindow : Window
 
         try
         {
-            var result = await _orchestrator.Cleanup.ExecuteCleanupAsync(selected, _vm.EmptyRecycleBinAfterClean, progress);
+            var result = await _orchestrator.Cleanup.ExecuteCleanupAsync(selected, _vm.PermanentDeleteDirectly, progress);
             _vm.CleanupBannerText = result.Summary;
 
             var detailLines = string.Join("\n", result.Outcomes.Take(10).Select(o => $"• {o.Name}：{o.Message}"));
@@ -220,6 +221,7 @@ public partial class MainWindow : Window
 
             var refreshed = await _orchestrator.Cleanup.ScanCandidatesAsync();
             _vm.ApplyCleanupCandidates(refreshed, _orchestrator.Formatter);
+            _vm.RefreshDriveSpaceQuick(_orchestrator.Formatter);
         }
         catch (Exception ex)
         {
@@ -264,6 +266,7 @@ public partial class MainWindow : Window
         try
         {
             var res = await _orchestrator.Cleanup.ArchiveFolderOldFilesAsync(label, folder, targetDrive, minAgeDays: 90, minSizeBytes: 100L * 1024 * 1024);
+            _vm.RefreshDriveSpaceQuick(_orchestrator.Formatter);
             MessageBox.Show(this, res.Summary, "归档结果", MessageBoxButton.OK, MessageBoxImage.Information);
         }
         finally

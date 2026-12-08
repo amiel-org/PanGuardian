@@ -149,7 +149,7 @@ public sealed class PanGuardianCoreTests : IDisposable
             SizeBytes = 6144
         };
 
-        var execRes = await svc.ExecuteCleanupAsync([candidate], emptyRecycleBinAfter: true);
+        var execRes = await svc.ExecuteCleanupAsync([candidate], permanentDeleteDirectly: true);
         Assert.True(execRes.Success);
         Assert.Equal(6144, execRes.TargetVerifiedReleasedBytes);
         Assert.True(Directory.Exists(cacheDir));
@@ -272,9 +272,74 @@ public sealed class PanGuardianCoreTests : IDisposable
         Assert.Contains("Cache", diag.SafeToCleanSubpaths);
     }
 
+    [Fact]
+    public void SafetyGuard_Blocks_CredentialFolders_SystemApps_And_NonAppDataUpdater()
+    {
+        var guard = new SafetyGuard();
+        Assert.True(guard.IsProtectedPath(@"C:\Users\alice\.ssh"));
+        Assert.True(guard.IsProtectedPath(@"C:\Users\alice\.aws\credentials"));
+        Assert.True(guard.IsProtectedPath(@"C:\Program Files\WindowsApps\OpenAI.Codex"));
+        Assert.True(guard.IsProtectedPath(@"C:\System Volume Information"));
+
+        var fakeUpdater = Path.Combine(_tempRoot, "my-app-updater");
+        Directory.CreateDirectory(fakeUpdater);
+        File.WriteAllBytes(Path.Combine(fakeUpdater, "app.exe"), new byte[1024]);
+        var check = guard.EvaluateDeleteTarget(fakeUpdater, isDirectory: true, clearContentsOnly: true, new SystemHealthStatusDto());
+        Assert.False(check.IsAllowed);
+    }
+
+    [Fact]
+    public void MigrationSwitch_Refuses_WhenSourceChangedAfterCopy()
+    {
+        var db = new SqliteDatabase(Path.Combine(_tempRoot, "mig_drift.db"));
+        var stateRepo = new SqliteMigrationStateRepository(db);
+        var platform = new FakePlatformService { AppClosed = true };
+        var formatter = new ByteSizeFormatter();
+
+        var executor = new MigrationExecutorService(new MigrationPrecheckService(platform, formatter), stateRepo);
+        var switcher = new MigrationSwitchService(platform, stateRepo);
+
+        var src = Path.Combine(_tempRoot, "WeChat_Drift");
+        var dst = Path.Combine(_tempRoot, "TargetD", "WeChat_Drift");
+        Directory.CreateDirectory(src);
+        File.WriteAllBytes(Path.Combine(src, "old.jpg"), new byte[1024]);
+
+        var candidate = new MigrationCandidateDto
+        {
+            AppName = "微信",
+            DisplayName = "FileStorage",
+            SourcePath = src,
+            SuggestedTargetPath = dst,
+            SizeBytes = 1024
+        };
+
+        Assert.True(executor.ExecuteCopy(candidate).Success);
+
+        File.WriteAllBytes(Path.Combine(src, "new_after_copy.jpg"), new byte[2048]);
+
+        var switchRes = switcher.SwitchToJunction(candidate);
+        Assert.False(switchRes.Success);
+        Assert.Contains("新写入", switchRes.Message);
+    }
+
+    [Fact]
+    public void DevAndAiCacheAdapter_NeverIncludes_WinGetPackages()
+    {
+        var fakeLocal = Path.Combine(_tempRoot, "FakeLocal");
+        var wingetPkgs = Path.Combine(fakeLocal, "Microsoft", "WinGet", "Packages", "SomePortableApp");
+        Directory.CreateDirectory(wingetPkgs);
+        File.WriteAllBytes(Path.Combine(wingetPkgs, "tool.exe"), new byte[2 * 1024 * 1024]);
+
+        var adapter = new DevAndAiCacheAdapter(userProfileOverride: _tempRoot, localAppDataOverride: fakeLocal);
+        var items = adapter.DiscoverCleanupCandidates(new SystemHealthStatusDto());
+        Assert.DoesNotContain(items, c => c.FullPath.Contains("WinGet", StringComparison.OrdinalIgnoreCase));
+    }
+
     private sealed class FakePlatformService : ISystemPlatformService
     {
         public bool AppClosed { get; set; } = true;
+        public int MoveToRecycleBinCalls { get; private set; }
+        public int PermanentDeleteCalls { get; private set; }
         public SystemHealthStatusDto GetSystemHealth() => new();
         public IReadOnlyList<DriveTargetDto> GetAvailableTargetDrives() => [];
         public string GetPreferredTargetDriveRoot() => string.Empty;
@@ -283,10 +348,16 @@ public sealed class PanGuardianCoreTests : IDisposable
         public long GetDriveAvailableFreeBytes(string path) => 50L * 1024 * 1024 * 1024;
         public void MoveToRecycleBin(string path, bool isDirectory)
         {
+            MoveToRecycleBinCalls++;
             if (isDirectory && Directory.Exists(path)) Directory.Delete(path, recursive: true);
             else if (File.Exists(path)) File.Delete(path);
         }
-        public void EmptyRecycleBin() { }
+        public void DeletePermanently(string path, bool isDirectory)
+        {
+            PermanentDeleteCalls++;
+            if (isDirectory && Directory.Exists(path)) Directory.Delete(path, recursive: true);
+            else if (File.Exists(path)) File.Delete(path);
+        }
         public void CreateDirectoryJunction(string linkPath, string targetPath) => Directory.CreateSymbolicLink(linkPath, targetPath);
         public (bool Success, string Message) RunElevatedDismComponentCleanup() => (true, "OK");
     }

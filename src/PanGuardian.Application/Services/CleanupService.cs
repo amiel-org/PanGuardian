@@ -48,7 +48,7 @@ public sealed class CleanupService : ICleanupService
 
     public Task<CleanupExecutionResultDto> ExecuteCleanupAsync(
         IEnumerable<CleanupCandidateDto> selectedCandidates,
-        bool emptyRecycleBinAfter,
+        bool permanentDeleteDirectly,
         IProgress<ScanProgressDto>? progress = null,
         CancellationToken cancellationToken = default)
     {
@@ -148,7 +148,11 @@ public sealed class CleanupService : ICleanupService
                     {
                         if (item.ClearContentsOnly)
                         {
-                            ClearDirectoryContentsSafely(item.FullPath, cancellationToken);
+                            ClearDirectoryContentsSafely(item.FullPath, permanentDeleteDirectly, cancellationToken);
+                        }
+                        else if (permanentDeleteDirectly)
+                        {
+                            _platformService.DeletePermanently(item.FullPath, isDirectory: true);
                         }
                         else
                         {
@@ -157,7 +161,14 @@ public sealed class CleanupService : ICleanupService
                     }
                     else if (File.Exists(item.FullPath))
                     {
-                        _platformService.MoveToRecycleBin(item.FullPath, isDirectory: false);
+                        if (permanentDeleteDirectly)
+                        {
+                            _platformService.DeletePermanently(item.FullPath, isDirectory: false);
+                        }
+                        else
+                        {
+                            _platformService.MoveToRecycleBin(item.FullPath, isDirectory: false);
+                        }
                     }
 
                     itemSuccess = true;
@@ -195,23 +206,18 @@ public sealed class CleanupService : ICleanupService
                 _snapshotRepo.RecordCleanupAudit(item.Name, item.FullPath, beforeBytes, afterBytes, itemSuccess, itemMessage);
             }
 
-            if (emptyRecycleBinAfter && succeeded > 0)
-            {
-                _platformService.EmptyRecycleBin();
-            }
-
             var driveFreeAfter = _platformService.GetDriveAvailableFreeBytes(driveAnchor);
             var targetVerifiedTotal = outcomes.Sum(o => o.VerifiedReleasedBytes);
             var driveNetDelta = driveFreeAfter - driveFreeBefore;
 
-            var summary = emptyRecycleBinAfter
-                ? $"处理完成：成功 {succeeded} 项，失败 {failed} 项，红线拦截 {blocked} 项。目标目录实测减少 {_formatter.FormatBytes(targetVerifiedTotal)}，已清空回收站，磁盘可用空间净变化 {_formatter.FormatSignedBytes(driveNetDelta)}。"
-                : $"处理完成：成功 {succeeded} 项，失败 {failed} 项，红线拦截 {blocked} 项。目标目录实测移出 {_formatter.FormatBytes(targetVerifiedTotal)}（已移入回收站，清空回收站后正式释放磁盘空间）。";
+            var summary = permanentDeleteDirectly
+                ? $"处理完成：成功 {succeeded} 项，失败 {failed} 项，红线拦截 {blocked} 项。目标目录实测释放 {_formatter.FormatBytes(targetVerifiedTotal)}，磁盘可用空间净变化 {_formatter.FormatSignedBytes(driveNetDelta)}（未触碰你回收站中的原有文件）。"
+                : $"处理完成：成功 {succeeded} 项，失败 {failed} 项，红线拦截 {blocked} 项。目标目录实测移出 {_formatter.FormatBytes(targetVerifiedTotal)} 至回收站（可随时还原；清空回收站后正式释放空间）。";
 
             return new CleanupExecutionResultDto
             {
                 Success = succeeded > 0 && failed == 0,
-                EmptiedRecycleBin = emptyRecycleBinAfter,
+                PermanentDeleteMode = permanentDeleteDirectly,
                 DriveFreeBeforeBytes = driveFreeBefore,
                 DriveFreeAfterBytes = driveFreeAfter,
                 TargetVerifiedReleasedBytes = targetVerifiedTotal,
@@ -356,7 +362,7 @@ public sealed class CleanupService : ICleanupService
         }, cancellationToken);
     }
 
-    private void ClearDirectoryContentsSafely(string directoryPath, CancellationToken cancellationToken)
+    private void ClearDirectoryContentsSafely(string directoryPath, bool permanentDeleteDirectly, CancellationToken cancellationToken)
     {
         foreach (var dir in Directory.EnumerateDirectories(directoryPath))
         {
@@ -364,7 +370,8 @@ public sealed class CleanupService : ICleanupService
             if (DirectoryMeasureHelper.IsReparsePoint(dir)) continue;
             try
             {
-                _platformService.MoveToRecycleBin(dir, isDirectory: true);
+                if (permanentDeleteDirectly) _platformService.DeletePermanently(dir, isDirectory: true);
+                else _platformService.MoveToRecycleBin(dir, isDirectory: true);
             }
             catch
             {
@@ -377,7 +384,8 @@ public sealed class CleanupService : ICleanupService
             if (DirectoryMeasureHelper.IsReparsePoint(file)) continue;
             try
             {
-                _platformService.MoveToRecycleBin(file, isDirectory: false);
+                if (permanentDeleteDirectly) _platformService.DeletePermanently(file, isDirectory: false);
+                else _platformService.MoveToRecycleBin(file, isDirectory: false);
             }
             catch
             {

@@ -6,7 +6,7 @@ public sealed record CleanupCandidateDto
     public required string Category { get; init; }
     public required string Name { get; init; }
     public required string FullPath { get; init; }
-    public string Tier { get; init; } = "A"; // A: 安全缓存, B: 开发/AI缓存, C: 系统级(需管理员), D: 手动归档
+    public string Tier { get; init; } = "A";
     public string RiskLevel { get; init; } = "Safe";
     public bool IsDirectory { get; init; } = true;
     public bool ClearContentsOnly { get; init; } = true;
@@ -37,7 +37,7 @@ public sealed record CleanupItemOutcomeDto
 public sealed record CleanupExecutionResultDto
 {
     public bool Success { get; init; }
-    public bool EmptiedRecycleBin { get; init; }
+    public bool PermanentDeleteMode { get; init; }
     public long DriveFreeBeforeBytes { get; init; }
     public long DriveFreeAfterBytes { get; init; }
     public long DriveNetReleasedBytes => DriveFreeAfterBytes - DriveFreeBeforeBytes;

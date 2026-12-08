@@ -253,8 +253,8 @@
 
                         <Border Grid.Row="1" Style="{StaticResource CardBorder}" Padding="14" Margin="0,0,0,12">
                             <DockPanel>
-                                <CheckBox DockPanel.Dock="Right" Content="移入回收站后自动清空（立即释放真实磁盘空间）"
-                                          IsChecked="{Binding EmptyRecycleBinAfterClean}" VerticalAlignment="Center" FontSize="12.5"/>
+                                <CheckBox DockPanel.Dock="Right" Content="直接彻底删除（不经回收站，立即释放空间，绝不触碰回收站原有文件）"
+                                          IsChecked="{Binding PermanentDeleteDirectly}" VerticalAlignment="Center" FontSize="12.5"/>
                                 <TextBlock Text="{Binding CleanupBannerText}" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource BrandBlue}" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,16,0"/>
                             </DockPanel>
                         </Border>
@@ -276,7 +276,7 @@
                                     <DataGridTextColumn Header="风险分档" Binding="{Binding TierLabel}" IsReadOnly="True" Width="125"/>
                                     <DataGridTextColumn Header="清理项目" Binding="{Binding Name}" IsReadOnly="True" Width="1.2*"/>
                                     <DataGridTextColumn Header="大小" Binding="{Binding SizeText}" IsReadOnly="True" Width="90"/>
-                                    <DataGridTextColumn Header="说明与风险提示" Binding="{Binding Description}" IsReadOnly="True" Width="1.5*"/>
+                                    <DataGridTextColumn Header="说明与风险提示" Binding="{Binding DisplayNote}" IsReadOnly="True" Width="1.5*"/>
                                 </DataGrid.Columns>
                             </DataGrid>
                         </Border>

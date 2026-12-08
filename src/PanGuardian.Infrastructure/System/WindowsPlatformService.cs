@@ -170,18 +170,37 @@ public sealed class WindowsPlatformService : ISystemPlatformService
     {
         if (OperatingSystem.IsWindows())
         {
-            var operation = new ShFileOperation
-            {
-                wFunc = FileOperationType.Delete,
-                pFrom = path + "\0\0",
-                fFlags = FileOperationFlags.AllowUndo
-                    | FileOperationFlags.NoConfirmation
-                    | FileOperationFlags.NoErrorUi
-                    | FileOperationFlags.Silent
-            };
+            var flags = FileOperationFlags.AllowUndo
+                | FileOperationFlags.NoConfirmation
+                | FileOperationFlags.NoErrorUi
+                | FileOperationFlags.Silent;
 
-            var result = SHFileOperation(ref operation);
-            if (operation.fAnyOperationsAborted)
+            int result;
+            bool aborted;
+            if (IntPtr.Size == 4)
+            {
+                var op32 = new ShFileOperation32
+                {
+                    wFunc = FileOperationType.Delete,
+                    pFrom = path + "\0\0",
+                    fFlags = flags
+                };
+                result = SHFileOperation32(ref op32);
+                aborted = op32.fAnyOperationsAborted;
+            }
+            else
+            {
+                var op64 = new ShFileOperation64
+                {
+                    wFunc = FileOperationType.Delete,
+                    pFrom = path + "\0\0",
+                    fFlags = flags
+                };
+                result = SHFileOperation64(ref op64);
+                aborted = op64.fAnyOperationsAborted;
+            }
+
+            if (aborted)
             {
                 throw new OperationCanceledException("操作已取消。");
             }
@@ -194,25 +213,90 @@ public sealed class WindowsPlatformService : ISystemPlatformService
             return;
         }
 
-        if (isDirectory && Directory.Exists(path))
+        DeletePermanently(path, isDirectory);
+    }
+
+    public void DeletePermanently(string path, bool isDirectory)
+    {
+        var target = ToExtendedPathIfNeeded(path);
+        if (isDirectory)
         {
-            Directory.Delete(path, recursive: true);
+            if (!Directory.Exists(target)) return;
+            DeleteDirectorySafeNoFollow(target);
         }
-        else if (File.Exists(path))
+        else
         {
-            File.Delete(path);
+            if (!File.Exists(target)) return;
+            ClearReadOnly(target);
+            File.Delete(target);
         }
     }
 
-    public void EmptyRecycleBin()
+    private static void DeleteDirectorySafeNoFollow(string dirPath)
     {
-        if (!OperatingSystem.IsWindows())
+        if (File.GetAttributes(dirPath).HasFlag(FileAttributes.ReparsePoint))
         {
+            Directory.Delete(dirPath, recursive: false);
             return;
         }
 
-        const uint flags = 0x00000001 | 0x00000002 | 0x00000004;
-        _ = SHEmptyRecycleBin(IntPtr.Zero, null, flags);
+        foreach (var file in Directory.EnumerateFiles(dirPath))
+        {
+            try
+            {
+                ClearReadOnly(file);
+                File.Delete(file);
+            }
+            catch
+            {
+            }
+        }
+
+        foreach (var sub in Directory.EnumerateDirectories(dirPath))
+        {
+            try
+            {
+                DeleteDirectorySafeNoFollow(sub);
+            }
+            catch
+            {
+            }
+        }
+
+        try
+        {
+            ClearReadOnly(dirPath);
+            Directory.Delete(dirPath, recursive: false);
+        }
+        catch
+        {
+        }
+    }
+
+    private static void ClearReadOnly(string path)
+    {
+        try
+        {
+            var attrs = File.GetAttributes(path);
+            if (attrs.HasFlag(FileAttributes.ReadOnly))
+            {
+                File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static string ToExtendedPathIfNeeded(string path)
+    {
+        var full = Path.GetFullPath(path);
+        if (OperatingSystem.IsWindows() && full.Length >= 248 && !full.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            return @"\\?\" + full;
+        }
+
+        return full;
     }
 
     public void CreateDirectoryJunction(string linkPath, string targetPath)
@@ -418,14 +502,31 @@ public sealed class WindowsPlatformService : ISystemPlatformService
         out int lpBytesReturned,
         IntPtr lpOverlapped);
 
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern int SHFileOperation(ref ShFileOperation fileOperation);
+    [DllImport("shell32.dll", EntryPoint = "SHFileOperationW", CharSet = CharSet.Unicode)]
+    private static extern int SHFileOperation32(ref ShFileOperation32 fileOperation);
 
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern int SHEmptyRecycleBin(IntPtr hwnd, string? pszRootPath, uint dwFlags);
+    [DllImport("shell32.dll", EntryPoint = "SHFileOperationW", CharSet = CharSet.Unicode)]
+    private static extern int SHFileOperation64(ref ShFileOperation64 fileOperation);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1, CharSet = CharSet.Unicode)]
+    private struct ShFileOperation32
+    {
+        public IntPtr hwnd;
+        public FileOperationType wFunc;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string pFrom;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string? pTo;
+        public FileOperationFlags fFlags;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool fAnyOperationsAborted;
+        public IntPtr hNameMappings;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string? lpszProgressTitle;
+    }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct ShFileOperation
+    private struct ShFileOperation64
     {
         public IntPtr hwnd;
         public FileOperationType wFunc;

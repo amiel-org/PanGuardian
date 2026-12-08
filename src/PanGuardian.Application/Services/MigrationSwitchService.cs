@@ -59,6 +59,14 @@ public sealed class MigrationSwitchService : IMigrationSwitcher
                 return BuildResult(sourcePath, targetPath, backupPath, false, "已存在历史备份目录，请先确认或清理后再切换。");
             }
 
+            var srcNow = DirectoryMeasureHelper.Measure(sourcePath);
+            var dstNow = DirectoryMeasureHelper.Measure(targetPath);
+            if (srcNow.FileCount != dstNow.FileCount || srcNow.TotalBytes != dstNow.TotalBytes)
+            {
+                return BuildResult(sourcePath, targetPath, backupPath, false,
+                    $"检测到源目录在复制后发生了新写入（源 {srcNow.FileCount} 文件 / {srcNow.TotalBytes} B，目标 {dstNow.FileCount} 文件 / {dstNow.TotalBytes} B）。为防止丢失新增数据，已拒绝切换，请先清理目标目录后重新执行第一步复制。");
+            }
+
             Directory.Move(sourcePath, backupPath);
 
             try
