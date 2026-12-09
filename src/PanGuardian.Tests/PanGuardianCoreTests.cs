@@ -47,11 +47,13 @@ public sealed class PanGuardianCoreTests : IDisposable
         Assert.True(guard.IsProtectedPath(@"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Network"));
         Assert.True(guard.IsProtectedPath(@"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Local Storage"));
 
-        var wuCheck = guard.EvaluateDeleteTarget(@"C:\Windows\SoftwareDistribution\Download", true, true, rebootHealth);
+        var wuPath = Path.Combine(_tempRoot, "Windows", "SoftwareDistribution", "Download");
+        Directory.CreateDirectory(wuPath);
+        var wuCheck = guard.EvaluateDeleteTarget(wuPath, true, true, rebootHealth);
         Assert.False(wuCheck.IsAllowed);
         Assert.Contains("RebootPending", wuCheck.Reason);
 
-        var wuNormal = guard.EvaluateDeleteTarget(@"C:\Windows\SoftwareDistribution\Download", true, true, normalHealth);
+        var wuNormal = guard.EvaluateDeleteTarget(wuPath, true, true, normalHealth);
         Assert.True(wuNormal.IsAllowed);
     }
 
@@ -281,7 +283,8 @@ public sealed class PanGuardianCoreTests : IDisposable
         Assert.True(guard.IsProtectedPath(@"C:\Program Files\WindowsApps\OpenAI.Codex"));
         Assert.True(guard.IsProtectedPath(@"C:\System Volume Information"));
 
-        var fakeUpdater = Path.Combine(_tempRoot, "my-app-updater");
+        var nonAppDataRoot = Path.Combine(AppContext.BaseDirectory, "NonAppDataTests_" + Guid.NewGuid().ToString("N"));
+        var fakeUpdater = Path.Combine(nonAppDataRoot, "my-app-updater");
         Directory.CreateDirectory(fakeUpdater);
         File.WriteAllBytes(Path.Combine(fakeUpdater, "app.exe"), new byte[1024]);
         var check = guard.EvaluateDeleteTarget(fakeUpdater, isDirectory: true, clearContentsOnly: true, new SystemHealthStatusDto());
@@ -335,6 +338,244 @@ public sealed class PanGuardianCoreTests : IDisposable
         Assert.DoesNotContain(items, c => c.FullPath.Contains("WinGet", StringComparison.OrdinalIgnoreCase));
     }
 
+    [Fact]
+    public async Task AiDriveAdvisor_AnalyzesWholeDrive_AndReturnsExecutableCandidateIds()
+    {
+        var snapshot = new DashboardSnapshotDto
+        {
+            DriveName = "C:",
+            ScanMode = "Deep",
+            TotalBytes = 500_000_000_000,
+            UsedBytes = 420_000_000_000,
+            FreeBytes = 80_000_000_000,
+            TopDirectories =
+            [
+                new DirectoryNodeDto
+                {
+                    Name = ".codex",
+                    FullPath = @"C:\Users\alice\.codex",
+                    Category = "用户目录",
+                    SizeBytes = 4_000_000_000,
+                    Description = "Codex 混合目录"
+                }
+            ]
+        };
+        var candidates = new[]
+        {
+            new CleanupCandidateDto
+            {
+                Id = "cache-safe",
+                Category = "开发缓存",
+                Name = "测试缓存",
+                FullPath = @"C:\Users\alice\AppData\Local\Demo\Cache",
+                Tier = "A",
+                SizeBytes = 100_000_000
+            }
+        };
+        var response = JsonSerializer.Serialize(new
+        {
+            choices = new[]
+            {
+                new
+                {
+                    message = new
+                    {
+                        content = """{"overall_summary":"主要空间来自开发工具目录","strategy":"先清理明确缓存","auto_cleanup_candidate_ids":["cache-safe"],"deferred_candidate_ids":[],"directory_advice":[{"directory_id":"D001","risk_level":"Review","summary":"混合目录","recommended_action":"只清理明确缓存"}],"warnings":[]}"""
+                    }
+                }
+            }
+        });
+        var advisor = new OpenAiCompatibleAdvisorService(
+            new SafetyGuard(),
+            new FakePlatformService(),
+            new HttpClient(new StubHttpMessageHandler(response)));
+        var config = new AiConfigDto { BaseUrl = "https://api.example.com/v1", Model = "test-model", ApiKey = "test-key" };
+
+        var preview = advisor.BuildDrivePromptPreview(snapshot, candidates, maskUserPaths: true);
+        Assert.Contains("cleanupCandidates", preview);
+        Assert.Contains("topDirectories", preview);
+        Assert.Contains("cache-safe", preview);
+        Assert.DoesNotContain(@"C:\Users\alice", preview);
+
+        var result = await advisor.DiagnoseDriveAsync(snapshot, candidates, config);
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Equal("cache-safe", Assert.Single(result.AutoCleanupCandidateIds));
+        Assert.Equal("D001", Assert.Single(result.DirectoryAdvice).DirectoryId);
+        Assert.Equal("主要空间来自开发工具目录", result.OverallSummary);
+    }
+
+    [Fact]
+    public void AiDriveCleanupPlanner_RejectsUnknownIdsAndAdminActions()
+    {
+        var safeDir = Path.Combine(_tempRoot, "Cache");
+        Directory.CreateDirectory(safeDir);
+        File.WriteAllBytes(Path.Combine(safeDir, "cache.bin"), new byte[2048]);
+        var safe = new CleanupCandidateDto
+        {
+            Id = "safe-cache",
+            Category = "缓存",
+            Name = "安全缓存",
+            FullPath = safeDir,
+            Tier = "A",
+            SizeBytes = 2048
+        };
+        var admin = new CleanupCandidateDto
+        {
+            Id = "admin-item",
+            Category = "系统",
+            Name = "管理员项目",
+            FullPath = safeDir,
+            Tier = "C",
+            RequiresAdmin = true,
+            SizeBytes = 2048
+        };
+        var diagnosis = new AiDriveDiagnosisDto
+        {
+            Success = true,
+            OverallSummary = "整盘测试",
+            Strategy = "只清理安全项",
+            AutoCleanupCandidateIds = ["safe-cache", "admin-item", "model-invented-id"]
+        };
+        var planner = new AiDriveCleanupPlanner(new SafetyGuard());
+
+        var plan = planner.Build(diagnosis, [safe, admin], new SystemHealthStatusDto());
+
+        Assert.True(plan.Success);
+        Assert.Equal("safe-cache", Assert.Single(plan.ExecutableCandidates).Id);
+        Assert.Contains(plan.ValidationNotes, x => x.Contains("未知候选 ID"));
+        Assert.Contains(plan.ValidationNotes, x => x.Contains("人工处理"));
+        Assert.True(plan.HasExecutableItems);
+        Assert.True(File.Exists(Path.Combine(safeDir, "cache.bin")));
+    }
+    [Fact]
+    public void AiDriveCleanupPlanner_ExecutesOnlyWhitelistedDirectCacheChildren()
+    {
+        var mixed = Path.Combine(_tempRoot, ".codex");
+        var temp = Path.Combine(mixed, ".tmp");
+        var memories = Path.Combine(mixed, "memories");
+        Directory.CreateDirectory(temp);
+        Directory.CreateDirectory(memories);
+        File.WriteAllBytes(Path.Combine(temp, "temp.bin"), new byte[4096]);
+        File.WriteAllBytes(Path.Combine(memories, "important.txt"), new byte[128]);
+
+        var snapshot = new DashboardSnapshotDto
+        {
+            DriveName = "C:",
+            TopDirectories =
+            [
+                new DirectoryNodeDto
+                {
+                    Name = ".codex",
+                    FullPath = mixed,
+                    SizeBytes = 4224,
+                    Category = "用户目录"
+                }
+            ]
+        };
+        var diagnosis = new AiDriveDiagnosisDto
+        {
+            Success = true,
+            OverallSummary = "混合目录",
+            Strategy = "只清缓存",
+            DirectoryAdvice =
+            [
+                new AiDriveDirectoryAdviceDto
+                {
+                    DirectoryId = "D001",
+                    Summary = "包含缓存和个人数据",
+                    SafeToCleanSubpaths = [".tmp", "memories", "../outside", @"C:\absolute"]
+                }
+            ]
+        };
+        var planner = new AiDriveCleanupPlanner(new SafetyGuard());
+
+        var plan = planner.Build(diagnosis, snapshot, [], new SystemHealthStatusDto());
+
+        var item = Assert.Single(plan.ExecutableCandidates);
+        Assert.Equal(temp, item.FullPath, ignoreCase: true);
+        Assert.Equal(4096, item.SizeBytes);
+        Assert.DoesNotContain(plan.ExecutableCandidates, x => x.FullPath.Contains("memories", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(plan.ValidationNotes, x => x.Contains("非白名单缓存子目录"));
+        Assert.True(File.Exists(Path.Combine(temp, "temp.bin")));
+        Assert.True(File.Exists(Path.Combine(memories, "important.txt")));
+    }
+    [Fact]
+    public async Task AiDriveAdvisor_ReasoningOnlyLengthResponse_ReportsRealCause()
+    {
+        var response = JsonSerializer.Serialize(new
+        {
+            choices = new[]
+            {
+                new
+                {
+                    finish_reason = "length",
+                    message = new { content = "", reasoning_content = new string('r', 256) }
+                }
+            }
+        });
+        var advisor = new OpenAiCompatibleAdvisorService(
+            new SafetyGuard(), new FakePlatformService(), new HttpClient(new StubHttpMessageHandler(response)));
+        var snapshot = new DashboardSnapshotDto { DriveName = "C:" };
+        var config = new AiConfigDto { BaseUrl = "https://api.example.com/v1", Model = "test", ApiKey = "key" };
+
+        var result = await advisor.DiagnoseDriveAsync(snapshot, [], config);
+
+        Assert.False(result.Success);
+        Assert.Contains("连续 4 轮", result.ErrorMessage);
+        Assert.Contains("finish_reason=length", result.ErrorMessage);
+        Assert.DoesNotContain("does not contain any JSON tokens", result.ErrorMessage);
+    }
+
+    [Fact]
+    public async Task AiDriveAdvisor_SupportsTextPartContentArrays()
+    {
+        const string plan = "{\"overall_summary\":\"整盘正常\",\"strategy\":\"只清缓存\",\"auto_cleanup_candidate_ids\":[],\"deferred_candidate_ids\":[],\"directory_advice\":[],\"warnings\":[]}";
+        var response = JsonSerializer.Serialize(new
+        {
+            choices = new[]
+            {
+                new
+                {
+                    finish_reason = "stop",
+                    message = new { content = new[] { new { type = "text", text = plan } } }
+                }
+            }
+        });
+        var advisor = new OpenAiCompatibleAdvisorService(
+            new SafetyGuard(), new FakePlatformService(), new HttpClient(new StubHttpMessageHandler(response)));
+        var snapshot = new DashboardSnapshotDto { DriveName = "C:" };
+        var config = new AiConfigDto { BaseUrl = "https://api.example.com/v1", Model = "test", ApiKey = "key" };
+
+        var result = await advisor.DiagnoseDriveAsync(snapshot, [], config);
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Equal("整盘正常", result.OverallSummary);
+    }
+    [Fact]
+    public async Task AiDriveAdvisor_AutomaticallyContinuesTruncatedJson()
+    {
+        const string first = "{\"overall_summary\":\"整盘\",\"strategy\":\"先";
+        const string second = "清缓存\",\"auto_cleanup_candidate_ids\":[],\"deferred_candidate_ids\":[],\"directory_advice\":[],\"warnings\":[]}";
+        var response1 = JsonSerializer.Serialize(new
+        {
+            choices = new[] { new { finish_reason = "length", message = new { content = first, reasoning_content = "analysis" } } }
+        });
+        var response2 = JsonSerializer.Serialize(new
+        {
+            choices = new[] { new { finish_reason = "stop", message = new { content = second, reasoning_content = "" } } }
+        });
+        var handler = new SequenceHttpMessageHandler(response1, response2);
+        var advisor = new OpenAiCompatibleAdvisorService(
+            new SafetyGuard(), new FakePlatformService(), new HttpClient(handler));
+        var snapshot = new DashboardSnapshotDto { DriveName = "C:" };
+        var config = new AiConfigDto { BaseUrl = "https://api.example.com/v1", Model = "test", ApiKey = "key" };
+
+        var result = await advisor.DiagnoseDriveAsync(snapshot, [], config);
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.Equal("先清缓存", result.Strategy);
+        Assert.Equal(2, handler.RequestCount);
+    }
     private sealed class FakePlatformService : ISystemPlatformService
     {
         public bool AppClosed { get; set; } = true;
@@ -358,10 +599,27 @@ public sealed class PanGuardianCoreTests : IDisposable
             if (isDirectory && Directory.Exists(path)) Directory.Delete(path, recursive: true);
             else if (File.Exists(path)) File.Delete(path);
         }
-        public void CreateDirectoryJunction(string linkPath, string targetPath) => Directory.CreateSymbolicLink(linkPath, targetPath);
+        public void CreateDirectoryJunction(string linkPath, string targetPath)
+            => new PanGuardian.Infrastructure.System.WindowsPlatformService().CreateDirectoryJunction(linkPath, targetPath);
         public (bool Success, string Message) RunElevatedDismComponentCleanup() => (true, "OK");
     }
 
+    private sealed class SequenceHttpMessageHandler : HttpMessageHandler
+    {
+        private readonly Queue<string> _responses;
+        public int RequestCount { get; private set; }
+        public SequenceHttpMessageHandler(params string[] responses) => _responses = new Queue<string>(responses);
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            RequestCount++;
+            if (_responses.Count == 0) throw new InvalidOperationException("No stub response configured.");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(_responses.Dequeue(), Encoding.UTF8, "application/json")
+            });
+        }
+    }
     private sealed class StubHttpMessageHandler : HttpMessageHandler
     {
         private readonly string _responseJson;

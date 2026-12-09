@@ -119,4 +119,10 @@ public interface IAiAdvisorService
     string BuildPromptPreview(DirectoryMetadataSummaryDto metadata);
     Task<AiConnectionTestResultDto> TestConnectionAsync(AiConfigDto config, CancellationToken cancellationToken = default);
     Task<AiDiagnosisResultDto> DiagnoseDirectoryAsync(string directoryPath, AiConfigDto config, CancellationToken cancellationToken = default);
+    string BuildDrivePromptPreview(DashboardSnapshotDto snapshot, IReadOnlyList<CleanupCandidateDto> candidates, bool maskUserPaths = true);
+    Task<AiDriveDiagnosisDto> DiagnoseDriveAsync(
+        DashboardSnapshotDto snapshot,
+        IReadOnlyList<CleanupCandidateDto> candidates,
+        AiConfigDto config,
+        CancellationToken cancellationToken = default);
 }

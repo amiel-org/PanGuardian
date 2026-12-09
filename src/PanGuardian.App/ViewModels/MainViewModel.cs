@@ -94,6 +94,13 @@ public sealed class SnapshotHistoryRowViewModel
     public required string FreeText { get; init; }
 }
 
+public sealed class AiPlanItemRowViewModel
+{
+    public required string Name { get; init; }
+    public required string Category { get; init; }
+    public required string SizeText { get; init; }
+    public required string FullPath { get; init; }
+}
 public sealed class MainViewModel : NotifyObject
 {
     private int _activeSectionIndex;
@@ -111,10 +118,11 @@ public sealed class MainViewModel : NotifyObject
     private bool _permanentDeleteDirectly = false;
     private string _selectedTargetDrive = string.Empty;
     private DirectoryRowViewModel? _selectedDirectory;
-    private string _aiMetadataPreview = "在左侧选择一个目录后，可点击“预览脱敏元数据”查看将发送给模型的字段（不含任何文件内容）。";
-    private string _aiResultHeader = "尚未执行 AI 诊断";
-    private string _aiResultRiskBadge = "待诊断";
-    private string _aiResultBody = "选择任意高占用目录后点击“AI 深度诊断”，大模型将帮助区分程序内核本体与真缓存，结果仍会经本地安全红线二次核验。";
+    private bool _hasAiCleanupPlan;
+    private string _aiMetadataPreview = "点击“AI 整盘分析”后，可在这里核对发送给模型的整盘脱敏摘要；不含文件内容。";
+    private string _aiResultHeader = "尚未生成整盘 AI 清理方案";
+    private string _aiResultRiskBadge = "待分析";
+    private string _aiResultBody = "主流程：扫描整个系统盘 → AI 汇总空间来源与候选项 → 生成清理白名单 → 你确认一次 → 本地引擎自动执行并实测释放空间。单目录诊断仅作为可选复查。";
     private string _aiSafetyGuardNote = string.Empty;
     private string _aiBaseUrl = "https://api.openai.com/v1";
     private string _aiModel = "gpt-4o-mini";
@@ -131,7 +139,7 @@ public sealed class MainViewModel : NotifyObject
     public bool IsBusy
     {
         get => _isBusy;
-        set { if (SetProperty(ref _isBusy, value)) Raise(nameof(IsNotBusy)); }
+        set { if (SetProperty(ref _isBusy, value)) { Raise(nameof(IsNotBusy)); Raise(nameof(CanExecuteAiPlan)); } }
     }
 
     public bool IsNotBusy => !IsBusy;
@@ -171,6 +179,12 @@ public sealed class MainViewModel : NotifyObject
         set => SetProperty(ref _selectedDirectory, value);
     }
 
+    public bool HasAiCleanupPlan
+    {
+        get => _hasAiCleanupPlan;
+        set { if (SetProperty(ref _hasAiCleanupPlan, value)) Raise(nameof(CanExecuteAiPlan)); }
+    }
+    public bool CanExecuteAiPlan => HasAiCleanupPlan && IsNotBusy;
     public string AiMetadataPreview { get => _aiMetadataPreview; set => SetProperty(ref _aiMetadataPreview, value); }
     public string AiResultHeader { get => _aiResultHeader; set => SetProperty(ref _aiResultHeader, value); }
     public string AiResultRiskBadge { get => _aiResultRiskBadge; set => SetProperty(ref _aiResultRiskBadge, value); }
@@ -190,6 +204,7 @@ public sealed class MainViewModel : NotifyObject
     public ObservableCollection<MigrationRowViewModel> MigrationCandidates { get; } = [];
     public ObservableCollection<DriveTargetDto> TargetDrives { get; } = [];
     public ObservableCollection<SnapshotHistoryRowViewModel> SnapshotHistory { get; } = [];
+    public ObservableCollection<AiPlanItemRowViewModel> AiPlanItems { get; } = [];
 
     public void RefreshDriveSpaceQuick(IStorageFormatter fmt)
     {
@@ -320,6 +335,76 @@ public sealed class MainViewModel : NotifyObject
             : $"已勾选 {selected.Count}/{CleanupCandidates.Count} 项，预计可处理 {fmt.FormatBytes(bytes)}（执行后将以实测空间差值为准）。";
     }
 
+    public void ApplyAiDrivePlan(AiDriveCleanupPlanDto plan, DashboardSnapshotDto snapshot, IStorageFormatter fmt)
+    {
+        AiPlanItems.Clear();
+        foreach (var item in plan.ExecutableCandidates)
+        {
+            AiPlanItems.Add(new AiPlanItemRowViewModel
+            {
+                Name = item.Name,
+                Category = item.Category,
+                SizeText = fmt.FormatBytes(item.SizeBytes),
+                FullPath = item.FullPath
+            });
+        }
+
+        var plannedIds = plan.ExecutableCandidates.Select(x => x.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in CleanupCandidates)
+        {
+            row.IsSelected = plannedIds.Contains(row.Raw.Id);
+        }
+        foreach (var item in plan.ExecutableCandidates)
+        {
+            if (CleanupCandidates.Any(x => x.Raw.Id.Equals(item.Id, StringComparison.OrdinalIgnoreCase))) continue;
+            CleanupCandidates.Add(new CleanupRowViewModel
+            {
+                Raw = item,
+                IsSelected = true,
+                TierLabel = "AI · 整盘方案",
+                Category = item.Category,
+                Name = item.Name,
+                FullPath = item.FullPath,
+                SizeText = fmt.FormatBytes(item.SizeBytes),
+                Description = item.Description,
+                WarningNote = item.WarningNote
+            });
+        }
+
+        HasAiCleanupPlan = plan.HasExecutableItems;
+        AiResultHeader = plan.HasExecutableItems ? "AI 整盘清理方案已就绪" : "AI 整盘分析完成（本轮仅建议）";
+        AiResultRiskBadge = plan.HasExecutableItems
+            ? $"待确认执行 {plan.ExecutableCandidates.Count} 项"
+            : "无自动清理项";
+
+        var directoryMap = snapshot.TopDirectories
+            .OrderByDescending(x => x.SizeBytes)
+            .Take(30)
+            .Select((x, index) => new { Id = $"D{index + 1:000}", x.Name, x.FullPath })
+            .ToDictionary(x => x.Id, x => x, StringComparer.OrdinalIgnoreCase);
+        var adviceLines = plan.DirectoryAdvice.Take(6).Select(a =>
+        {
+            var label = directoryMap.TryGetValue(a.DirectoryId, out var d) ? $"{d.Name}（{d.FullPath}）" : a.DirectoryId;
+            var clean = a.SafeToCleanSubpaths.Count == 0 ? "无自动子项" : string.Join("、", a.SafeToCleanSubpaths);
+            return $"• {label}：{a.Summary} 建议：{a.RecommendedAction}；AI 缓存子项：{clean}";
+        });
+        var warningLines = plan.Warnings.Take(5).Select(x => $"• {x}");
+
+        AiResultBody = $"整盘结论：{plan.OverallSummary}\n\n执行策略：{plan.Strategy}\n\n自动清理计划：{plan.ExecutableCandidates.Count} 项，预计处理 {fmt.FormatBytes(plan.EstimatedBytes)}（以执行后实测为准）。\n\n重点目录建议：\n{string.Join("\n", adviceLines)}\n\nAI 提醒：\n{string.Join("\n", warningLines)}";
+        AiSafetyGuardNote = "安全边界：AI 只能选择本地扫描候选，或已扫描目录下的白名单缓存直接子目录；不能提供任意路径或执行命令；系统级、管理员、DISM、归档和本地红线拦截项均已排除。"
+            + (plan.ValidationNotes.Count > 0 ? "\n" + string.Join("\n", plan.ValidationNotes.Take(8).Select(x => "• " + x)) : string.Empty);
+
+        if (plan.HasExecutableItems)
+        {
+            CleanupBannerText = $"AI 整盘方案已同步到安全清理列表：{plan.ExecutableCandidates.Count} 项，预计 {fmt.FormatBytes(plan.EstimatedBytes)}，等待你确认执行。";
+        }
+    }
+
+    public void ClearAiDrivePlan()
+    {
+        HasAiCleanupPlan = false;
+        AiPlanItems.Clear();
+    }
     public void ApplyMigrationPlan(MigrationPlanDto plan, IStorageFormatter fmt)
     {
         TargetDrives.Clear();

@@ -20,6 +20,10 @@ public partial class MainWindow : Window
     private readonly MainViewModel _vm;
     private CancellationTokenSource? _activeCts;
     private bool _initialized;
+    private readonly AiDriveCleanupPlanner _aiDrivePlanner;
+    private DashboardSnapshotDto? _latestSnapshot;
+    private IReadOnlyList<CleanupCandidateDto> _latestCleanupCandidates = [];
+    private AiDriveCleanupPlanDto? _currentAiDrivePlan;
 
     public MainWindow()
     {
@@ -33,6 +37,7 @@ public partial class MainWindow : Window
         var safetyGuard = new SafetyGuard();
         var aiStore = new DpapiAiConfigStore();
         var aiAdvisor = new OpenAiCompatibleAdvisorService(safetyGuard, platform);
+        _aiDrivePlanner = new AiDriveCleanupPlanner(safetyGuard);
 
         ISourceAdapter[] adapters =
         [
@@ -133,9 +138,13 @@ public partial class MainWindow : Window
         try
         {
             var snap = await _orchestrator.ScanAsync(mode, progress, ct);
+            _latestSnapshot = snap;
             _vm.ApplySnapshot(snap, _orchestrator.Formatter);
 
             var candidates = await _orchestrator.Cleanup.ScanCandidatesAsync(ct);
+            _latestCleanupCandidates = candidates;
+            _currentAiDrivePlan = null;
+            _vm.ClearAiDrivePlan();
             _vm.ApplyCleanupCandidates(candidates, _orchestrator.Formatter);
 
             var migPlan = await Task.Run(() => _orchestrator.MigrationPlanner.BuildPlan(_vm.SelectedTargetDrive), ct);
@@ -164,6 +173,9 @@ public partial class MainWindow : Window
         try
         {
             var candidates = await _orchestrator.Cleanup.ScanCandidatesAsync();
+            _latestCleanupCandidates = candidates;
+            _currentAiDrivePlan = null;
+            _vm.ClearAiDrivePlan();
             _vm.ApplyCleanupCandidates(candidates, _orchestrator.Formatter);
         }
         catch (Exception ex)
@@ -275,6 +287,142 @@ public partial class MainWindow : Window
         }
     }
 
+    private async void OnRunDriveAiDiagnosisClick(object sender, RoutedEventArgs e)
+    {
+        if (_vm.IsBusy) return;
+        if (_latestSnapshot is null)
+        {
+            MessageBox.Show(this, "请先完成一次系统盘扫描。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var cfg = BuildCurrentAiConfigFromUi();
+        if (!cfg.IsConfigured)
+        {
+            MessageBox.Show(this, "请先到“设置与 API 配置”填写 Base URL、API Key 和 Model。", "未配置 AI", MessageBoxButton.OK, MessageBoxImage.Information);
+            _vm.ActiveSectionIndex = 4;
+            return;
+        }
+
+        _activeCts?.Dispose();
+        _activeCts = new CancellationTokenSource();
+        var ct = _activeCts.Token;
+        _currentAiDrivePlan = null;
+        _vm.ClearAiDrivePlan();
+        _vm.IsBusy = true;
+        _vm.BusyPercent = 20;
+        _vm.BusyMessage = "AI 正在深度分析整个系统盘，长输出会自动续写；完整推理可能需要几分钟，请稍候...";
+
+        try
+        {
+            var diagnosis = await _orchestrator.AiAdvisor.DiagnoseDriveAsync(
+                _latestSnapshot,
+                _latestCleanupCandidates,
+                cfg,
+                ct);
+            _vm.BusyPercent = 75;
+            _vm.BusyMessage = "正在用本地安全红线复核 AI 清理白名单...";
+
+            var plan = _aiDrivePlanner.Build(diagnosis, _latestSnapshot, _latestCleanupCandidates, _latestSnapshot.SystemHealth);
+            if (!string.IsNullOrWhiteSpace(plan.RawRequestPreview))
+            {
+                _vm.AiMetadataPreview = plan.RawRequestPreview;
+            }
+
+            if (!plan.Success)
+            {
+                _vm.AiResultHeader = "整盘 AI 诊断失败";
+                _vm.AiResultRiskBadge = "错误";
+                _vm.AiResultBody = plan.ErrorMessage;
+                _vm.AiSafetyGuardNote = string.Empty;
+                return;
+            }
+
+            _currentAiDrivePlan = plan;
+            _vm.ApplyAiDrivePlan(plan, _latestSnapshot, _orchestrator.Formatter);
+        }
+        catch (OperationCanceledException)
+        {
+            _vm.AiResultHeader = "已取消整盘 AI 诊断";
+            _vm.AiResultBody = "未生成或执行任何清理计划。";
+        }
+        finally
+        {
+            _vm.IsBusy = false;
+            _vm.BusyPercent = 0;
+        }
+    }
+
+    private async void OnExecuteAiDrivePlanClick(object sender, RoutedEventArgs e)
+    {
+        if (_vm.IsBusy || _currentAiDrivePlan is null || !_currentAiDrivePlan.HasExecutableItems) return;
+        var plan = _currentAiDrivePlan;
+        var items = plan.ExecutableCandidates;
+        var modeDesc = _vm.PermanentDeleteDirectly
+            ? "直接彻底删除（立即释放空间，不可从回收站恢复）"
+            : "移入回收站（可恢复，清空回收站后正式释放空间）";
+        var itemLines = string.Join("\n", items.Take(15).Select(x =>
+            $"• {x.Name}｜{_orchestrator.Formatter.FormatBytes(x.SizeBytes)}\n  {x.FullPath}"));
+
+        var confirm = MessageBox.Show(
+            this,
+            $"AI 已完成整盘分析并选择 {items.Count} 项，预计处理 {_orchestrator.Formatter.FormatBytes(plan.EstimatedBytes)}。\n\n{plan.Strategy}\n\n执行方式：{modeDesc}\n\n{itemLines}\n\n本地安全红线会逐项再次复核。确认让 AI 方案进入自动清理执行器吗？",
+            "确认执行 AI 整盘清理方案",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+        if (confirm != MessageBoxResult.Yes) return;
+
+        _activeCts?.Dispose();
+        _activeCts = new CancellationTokenSource();
+        var ct = _activeCts.Token;
+        _vm.IsBusy = true;
+        _vm.BusyPercent = 5;
+        _vm.BusyMessage = "正在执行 AI 清理方案并实测核验...";
+        var progress = new Progress<ScanProgressDto>(p =>
+        {
+            _vm.BusyMessage = p.Stage;
+            _vm.BusyPercent = p.Percent;
+        });
+
+        try
+        {
+            var result = await _orchestrator.Cleanup.ExecuteCleanupAsync(
+                items,
+                _vm.PermanentDeleteDirectly,
+                progress,
+                ct);
+            var detailLines = string.Join("\n", result.Outcomes.Take(12).Select(o => $"• {o.Name}：{o.Message}"));
+
+            _currentAiDrivePlan = null;
+            _vm.ClearAiDrivePlan();
+            _vm.AiResultHeader = "AI 整盘清理方案已执行";
+            _vm.AiResultRiskBadge = $"成功 {result.SucceededCount} / 失败 {result.FailedCount} / 拦截 {result.BlockedCount}";
+            _vm.AiResultBody = $"{result.Summary}\n\n{detailLines}";
+            _vm.AiSafetyGuardNote = "以上为本地清理执行器的真实结果，不是模型估算；每个项目均记录清理前后大小与安全校验结果。";
+
+            var refreshed = await _orchestrator.Cleanup.ScanCandidatesAsync(ct);
+            _latestCleanupCandidates = refreshed;
+            _vm.ApplyCleanupCandidates(refreshed, _orchestrator.Formatter);
+            _vm.RefreshDriveSpaceQuick(_orchestrator.Formatter);
+            _vm.CleanupBannerText = result.Summary;
+            MessageBox.Show(this, $"{result.Summary}\n\n{detailLines}", "AI 清理实测报告", MessageBoxButton.OK,
+                result.FailedCount == 0 ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        }
+        catch (OperationCanceledException)
+        {
+            _vm.AiResultHeader = "AI 清理已取消";
+            _vm.AiResultBody = "任务被取消；已经完成的子项目以 SQLite 审计记录为准。";
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"AI 清理执行失败：{ex.Message}", "执行错误", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            _vm.IsBusy = false;
+            _vm.BusyPercent = 0;
+        }
+    }
     private void OnPreviewAiMetadataClick(object sender, RoutedEventArgs e)
     {
         if (_vm.SelectedDirectory is null)
@@ -290,6 +438,8 @@ public partial class MainWindow : Window
     private async void OnRunAiDiagnosisClick(object sender, RoutedEventArgs e)
     {
         if (_vm.IsBusy) return;
+        _currentAiDrivePlan = null;
+        _vm.ClearAiDrivePlan();
         if (_vm.SelectedDirectory is null)
         {
             MessageBox.Show(this, "请先在左侧列表选择一个目录。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);

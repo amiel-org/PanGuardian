@@ -8,7 +8,7 @@ using PanGuardian.Domain.Interfaces;
 
 namespace PanGuardian.Infrastructure.Ai;
 
-public sealed class OpenAiCompatibleAdvisorService : IAiAdvisorService
+public sealed partial class OpenAiCompatibleAdvisorService : IAiAdvisorService
 {
     private readonly HttpClient _httpClient;
     private readonly ISafetyGuard _safetyGuard;
@@ -21,7 +21,7 @@ public sealed class OpenAiCompatibleAdvisorService : IAiAdvisorService
     {
         _safetyGuard = safetyGuard;
         _platformService = platformService;
-        _httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(45) };
+        _httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(300) };
     }
 
     public DirectoryMetadataSummaryDto CollectMetadata(string directoryPath, bool maskUserPaths = true, CancellationToken cancellationToken = default)
@@ -300,17 +300,78 @@ public sealed class OpenAiCompatibleAdvisorService : IAiAdvisorService
     }
 
     private static string ExtractAssistantContent(string rawResponse)
+        => ExtractAssistantPayload(rawResponse).Content;
+
+    private static (string Content, string FinishReason, int ReasoningLength) ExtractAssistantPayload(
+        string rawResponse,
+        bool allowEmptyContent = false)
     {
-        using var doc = JsonDocument.Parse(rawResponse);
-        var choices = doc.RootElement.GetProperty("choices");
-        if (choices.GetArrayLength() == 0)
+        if (string.IsNullOrWhiteSpace(rawResponse))
         {
-            throw new InvalidOperationException("模型未返回 choices。");
+            throw new InvalidOperationException("模型接口返回了空 HTTP 响应。");
         }
 
-        return choices[0].GetProperty("message").GetProperty("content").GetString() ?? string.Empty;
-    }
+        using var doc = JsonDocument.Parse(rawResponse);
+        if (!doc.RootElement.TryGetProperty("choices", out var choices)
+            || choices.ValueKind != JsonValueKind.Array
+            || choices.GetArrayLength() == 0)
+        {
+            throw new InvalidOperationException("模型响应中没有 choices。");
+        }
 
+        var choice = choices[0];
+        var finishReason = choice.TryGetProperty("finish_reason", out var finish)
+            ? finish.GetString() ?? string.Empty
+            : string.Empty;
+        if (!choice.TryGetProperty("message", out var message))
+        {
+            throw new InvalidOperationException("模型响应中没有 message。");
+        }
+
+        var reasoningLength = 0;
+        if (message.TryGetProperty("reasoning_content", out var reasoning)
+            && reasoning.ValueKind == JsonValueKind.String)
+        {
+            reasoningLength = reasoning.GetString()?.Length ?? 0;
+        }
+
+        var content = string.Empty;
+        if (message.TryGetProperty("content", out var contentEl))
+        {
+            if (contentEl.ValueKind == JsonValueKind.String)
+            {
+                content = contentEl.GetString() ?? string.Empty;
+            }
+            else if (contentEl.ValueKind == JsonValueKind.Array)
+            {
+                var parts = new List<string>();
+                foreach (var part in contentEl.EnumerateArray())
+                {
+                    if (part.ValueKind == JsonValueKind.String)
+                    {
+                        parts.Add(part.GetString() ?? string.Empty);
+                    }
+                    else if (part.ValueKind == JsonValueKind.Object && part.TryGetProperty("text", out var text))
+                    {
+                        if (text.ValueKind == JsonValueKind.String) parts.Add(text.GetString() ?? string.Empty);
+                        if (text.ValueKind == JsonValueKind.Object && text.TryGetProperty("value", out var value)
+                            && value.ValueKind == JsonValueKind.String) parts.Add(value.GetString() ?? string.Empty);
+                    }
+                }
+                content = string.Join("\n", parts);
+            }
+        }
+
+        if (!allowEmptyContent && string.IsNullOrWhiteSpace(content))
+        {
+            var reason = finishReason.Equals("length", StringComparison.OrdinalIgnoreCase)
+                ? $"模型把输出 token 额度耗尽在推理阶段，尚未输出 JSON（finish_reason=length，reasoning_content={reasoningLength} 字符）。"
+                : $"模型返回了空 content（finish_reason={finishReason}，reasoning_content={reasoningLength} 字符）。";
+            throw new InvalidOperationException(reason);
+        }
+
+        return (content, finishReason, reasoningLength);
+    }
     private static AiDiagnosisResultDto ParseDiagnosisJson(string content, string targetPath, string previewJson)
     {
         var cleaned = content.Trim();

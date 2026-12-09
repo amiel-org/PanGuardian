@@ -31,7 +31,7 @@
 
                 <StackPanel>
                     <Button Content="总览仪表盘" Style="{StaticResource NavButton}" Tag="0" Click="OnNavClick"/>
-                    <Button Content="空间分析与 AI 诊断" Style="{StaticResource NavButton}" Tag="1" Click="OnNavClick"/>
+                    <Button Content="AI 整盘治理" Style="{StaticResource NavButton}" Tag="1" Click="OnNavClick"/>
                     <Button Content="安全清理与归档" Style="{StaticResource NavButton}" Tag="2" Click="OnNavClick"/>
                     <Button Content="微信与企微迁移" Style="{StaticResource NavButton}" Tag="3" Click="OnNavClick"/>
                     <Button Content="设置与 API 配置" Style="{StaticResource NavButton}" Tag="4" Click="OnNavClick"/>
@@ -169,8 +169,8 @@
                         <DockPanel Grid.Row="0" Margin="0,0,0,14">
                             <Button DockPanel.Dock="Right" Content="深度扫描刷新" Style="{StaticResource SecondaryButton}" IsEnabled="{Binding IsNotBusy}" Click="OnDeepScanClick"/>
                             <StackPanel>
-                                <TextBlock Text="空间分析与 AI 深度诊断" FontSize="22" FontWeight="Bold"/>
-                                <TextBlock Text="覆盖 AppData、用户隐藏目录、Windows 组件与 Program Files；选中任意未知大户可调用 AI 区分内核与真缓存。" FontSize="13" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,0"/>
+                                <TextBlock Text="AI 整盘诊断与自动清理" FontSize="22" FontWeight="Bold"/>
+                                <TextBlock Text="主流程由 AI 汇总整个 C 盘并生成清理白名单；左侧是扫描事实，右侧是 AI 计划与执行器。单目录诊断仅作可选复查。" FontSize="13" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,0"/>
                             </StackPanel>
                         </DockPanel>
 
@@ -199,13 +199,12 @@
                             <Border Grid.Column="2" Style="{StaticResource CardBorder}">
                                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                                     <StackPanel>
-                                        <TextBlock Text="选中目录与 AI 诊断副驾" FontSize="16" FontWeight="Bold"/>
-                                        <TextBlock Text="{Binding SelectedDirectory.FullPath}" FontSize="12" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,6,0,12"/>
+                                        <TextBlock Text="AI 整盘清理驾驶舱" FontSize="17" FontWeight="Bold"/>
+                                        <TextBlock Text="整盘扫描事实 → AI 统一分析 → 清理白名单 → 一次确认 → 自动执行与实测报告" FontSize="12" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,6,0,12"/>
 
-                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
-                                            <Button Content="AI 深度诊断" Style="{StaticResource PrimaryButton}" IsEnabled="{Binding IsNotBusy}" Click="OnRunAiDiagnosisClick" Margin="0,0,8,0"/>
-                                            <Button Content="预览脱敏元数据" Style="{StaticResource SecondaryButton}" IsEnabled="{Binding IsNotBusy}" Click="OnPreviewAiMetadataClick"/>
-                                        </StackPanel>
+                                        <Button Content="① AI 整盘分析并生成清理方案" Style="{StaticResource PrimaryButton}" IsEnabled="{Binding IsNotBusy}" Click="OnRunDriveAiDiagnosisClick" HorizontalContentAlignment="Center"/>
+                                        <Button Content="② 确认并执行 AI 清理方案" Style="{StaticResource PrimaryButton}" IsEnabled="{Binding CanExecuteAiPlan}" Click="OnExecuteAiDrivePlanClick" Margin="0,8,0,0" HorizontalContentAlignment="Center"/>
+                                        <CheckBox Content="执行时彻底删除（默认关闭：先移入回收站）" IsChecked="{Binding PermanentDeleteDirectly}" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="2,10,0,14"/>
 
                                         <Border Background="{StaticResource BgSubtle}" CornerRadius="8" Padding="12" Margin="0,0,0,12">
                                             <StackPanel>
@@ -220,10 +219,35 @@
                                             </StackPanel>
                                         </Border>
 
-                                        <TextBlock Text="脱敏元数据预览（仅发结构摘要，不传文件内容）" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,6"/>
+                                        <TextBlock Text="AI 已选择、等待你确认的执行项目" FontSize="12.5" FontWeight="SemiBold" Margin="0,2,0,6" Visibility="{Binding HasAiCleanupPlan, Converter={StaticResource BoolToVis}}"/>
+                                        <ItemsControl ItemsSource="{Binding AiPlanItems}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Border BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="0,0,0,1" Padding="4,7">
+                                                        <StackPanel>
+                                                            <DockPanel>
+                                                                <TextBlock DockPanel.Dock="Right" Text="{Binding SizeText}" FontWeight="SemiBold" FontSize="12" Margin="8,0,0,0"/>
+                                                                <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="12.5" TextWrapping="Wrap"/>
+                                                            </DockPanel>
+                                                            <TextBlock Text="{Binding FullPath}" FontSize="11" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                                                        </StackPanel>
+                                                    </Border>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+
+                                        <Separator Margin="0,16,0,12"/>
+                                        <TextBlock Text="可选：单目录深度复查（不是整盘流程的必经步骤）" FontSize="12.5" FontWeight="SemiBold"/>
+                                        <TextBlock Text="{Binding SelectedDirectory.FullPath}" FontSize="11.5" Foreground="{StaticResource TextMuted}" TextWrapping="Wrap" Margin="0,5,0,8"/>
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                                            <Button Content="单目录 AI 复查" Style="{StaticResource SecondaryButton}" IsEnabled="{Binding IsNotBusy}" Click="OnRunAiDiagnosisClick" Margin="0,0,8,0"/>
+                                            <Button Content="预览该目录元数据" Style="{StaticResource SecondaryButton}" IsEnabled="{Binding IsNotBusy}" Click="OnPreviewAiMetadataClick"/>
+                                        </StackPanel>
+
+                                        <TextBlock Text="整盘脱敏元数据预览（只发结构摘要，不发文件内容）" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,6"/>
                                         <TextBox Text="{Binding AiMetadataPreview}" IsReadOnly="True" TextWrapping="Wrap" AcceptsReturn="True"
-                                                 FontFamily="Consolas" FontSize="11.5" Background="#F8FAFC" BorderBrush="{StaticResource BorderBrushLight}"
-                                                 Padding="10" MinHeight="160"/>
+                                                 FontFamily="Consolas" FontSize="11" Background="#F8FAFC" BorderBrush="{StaticResource BorderBrushLight}"
+                                                 Padding="10" MinHeight="180" MaxHeight="300"/>
                                     </StackPanel>
                                 </ScrollViewer>
                             </Border>
